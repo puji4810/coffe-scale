@@ -2,9 +2,11 @@
 // and survives cache clears, which matters because brew curves are the
 // user's data, not app state.
 //
-//   beans { id, name, brand, process, variety, estate, dose, note, created }
+//   beans { id, name, brand, process, variety, estate, dose, ratio,
+//           roastDate, bagWeight, remainingG, brewer, grind, tempC, recipeId, note, created }
 //   brews { id, beanId|null, date, durationS, dose, liquid, rating 0-5,
-//           fav, note, t[], w[], f[], breaks[], flowFit {version,windowS,f[]} }
+//           fav, note, brewer, grind, tempC, recipeId,
+//           t[], w[], f[], breaks[], flowFit {version,windowS,f[]} }
 // f[] is the original device flow; flowFit is derived from weight on reset.
 // Older rows need no migration: the library fits their weight on demand.
 
@@ -60,11 +62,12 @@ export const brews = {
     clear: () => store('brews', 'readwrite', s => wrap(s.clear())),
 };
 
-export async function exportAll() {
+export async function exportAll(extras = {}) {
     return {
         app: 'coffee-scale', version: 1, exported: new Date().toISOString(),
         beans: await beans.list(),
         brews: await brews.list(),
+        ...extras,
     };
 }
 

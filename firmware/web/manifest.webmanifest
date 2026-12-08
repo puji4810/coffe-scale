@@ -1,16 +1,24 @@
 {
+  "id": "./",
   "name": "coffee scale",
   "short_name": "scale",
-  "description": "通过 Web 蓝牙连接 ESP32-S3 咖啡秤：屏幕镜像、冲煮曲线与豆子记录",
+  "description": "通过 Web 蓝牙连接 ESP32-S3 咖啡秤：屏幕镜像、实时流速曲线、分段冲煮引导与豆子记录",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
-  "background_color": "#161616",
-  "theme_color": "#161616",
+  "background_color": "#1E2123",
+  "theme_color": "#1E2123",
+  "categories": ["food", "utilities", "lifestyle"],
   "icons": [
-    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
     { "src": "./icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "开始冲煮", "short_name": "称重", "url": "./#weigh", "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "豆子库", "short_name": "豆子", "url": "./#beans", "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "校准秤", "short_name": "校准", "url": "./#cal", "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }] }
   ]
 }

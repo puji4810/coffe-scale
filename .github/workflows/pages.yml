@@ -50,6 +50,9 @@ jobs:
           node ble_test.mjs
           node brew_flow_test.mjs
           node ocr_test.mjs
+          node recipes_test.mjs
+          node pour_phases_test.mjs
+          node sim_test.mjs
 
       - name: fetch OCR models
         run: firmware/web/fetch_ocr.sh

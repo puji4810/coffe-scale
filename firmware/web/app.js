@@ -1,9 +1,8 @@
-// coffee-scale web app — mirror client for the on-device UI.
-//   BLE notifications to the scale: 20-byte state frames @20 Hz out,
-//   tiny command writes in (scale_proto/proto.hpp is the wire ABI; WASM
-//   decodes it). The canvas runs the device's real LVGL UI
-//   (scale_screen.wasm), so the mirror is pixel-identical to the ST7789.
-//   Chart is vendored uPlot.
+// coffee-scale web app — mirror client + specialty brew studio.
+//   BLE notifications: 20-byte state frames @20 Hz out, tiny command writes in
+//   (scale_proto/proto.hpp is the wire ABI; WASM decodes it). The canvas runs
+//   the device's real LVGL UI (scale_screen.wasm); ScaleSim provides a full
+//   20 Hz virtual scale when no hardware is connected.
 
 import ScaleScreenFactory from './dist/scale_screen.mjs';
 import { ScaleChart, brewPlot } from './chart.js';
@@ -11,37 +10,40 @@ import { brewFlow, recordedCurves, flowStats } from './brew_flow.js';
 import { ScaleLink } from './ble.js';
 import * as DB from './store.js';
 import { initScan } from './scan.js';
+import {
+    loadCustomRecipes, saveCustomRecipes, allRecipes, getRecipe,
+    resolveStages, activeStage, recipeCurve,
+} from './recipes.js';
+import { detectPourPhases } from './pour_phases.js';
+import {
+    isSoundOn, setSoundOn, unlockSound, cueTick, cueStage, cueTarget, cueSave,
+} from './sound.js';
+import { ScaleSim } from './sim.js';
+import { shareOrDownloadCard } from './share_card.js';
 
 if ('serviceWorker' in navigator) {
-    // captured before register() — the very first install also fires
-    // controllerchange (null → sw), which is not an "update"
     const hadCtrl = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('./sw.js').then(reg => {
         let prompted = false;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
-            // a deployed update skipWaits and takes control right away —
-            // offer a reload rather than silently swapping caches under
-            // a long-open tab
             if (!hadCtrl || prompted) return;
             prompted = true;
             toast('新版本已就绪', { label: '刷新', fn: () => location.reload() });
         });
         setInterval(() => reg.update(), 60 * 60 * 1000);
     }).catch(() => {});
-    // the ~50 MB OCR models in Cache Storage are the first thing a
-    // best-effort bucket evicts under pressure — persist() pins them.
-    // Auto-granted for installed PWAs, silently refused in plain tabs.
     navigator.storage?.persist?.().catch(() => {});
 }
 
 const Screen = await ScaleScreenFactory();
 Screen.init();
 
-// --- canvas ----------------------------------------------------------------
+// --- canvas -----------------------------------------------------------------
 
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const W = Screen.width(), H = Screen.height();
+let screenDirtyUntil = performance.now() + 800;
 
 function blit() {
     const px = Screen.framebuffer();
@@ -53,12 +55,11 @@ function blit() {
 // --- helpers ----------------------------------------------------------------
 
 const $ = id => document.getElementById(id);
-
-// Same-value DOM writes still mark nodes dirty — at 20 Hz that adds up,
-// so hot-path nodes are only touched when the value actually changes.
-const setTxt = (el, s) => { if (el._t !== s) { el._t = s; el.textContent = s; } };
-const setCss = (el, p, s) => { if (el['_' + p] !== s) { el['_' + p] = s; el.style[p] = s; } };
-const setCls = (el, s) => { if (el._c !== s) { el._c = s; el.className = s; } };
+const setTxt = (el, s) => { if (el && el._t !== s) { el._t = s; el.textContent = s; } };
+const setCss = (el, p, s) => { if (el && el['_' + p] !== s) { el['_' + p] = s; el.style[p] = s; } };
+const setCls = (el, s) => { if (el && el._c !== s) { el._c = s; el.className = s; } };
+const esc = s => String(s ?? '').replace(/[&<>"]/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 let toastTimer = null, toastAct = null;
 function toast(msg, action) {
@@ -73,19 +74,15 @@ function toast(msg, action) {
     }
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'),
-                            action ? 6000 : 3000);
+    toastTimer = setTimeout(() => el.classList.remove('show'), action ? 6000 : 3000);
 }
 $('toast-act').onclick = () => {
     $('toast').classList.remove('show');
     toastAct?.fn();
 };
 
-// haptic nudge — Android only; iOS ignores navigator.vibrate entirely
 const buzz = p => navigator.vibrate?.(p);
 
-// confirm-twice: first click arms the button (red, new label) for 3 s;
-// a second click inside the window runs the action, else it reverts.
 function armConfirm(btn, confirmLabel, action) {
     if (btn.dataset.armed) {
         clearTimeout(+btn.dataset.armT);
@@ -106,17 +103,82 @@ function armConfirm(btn, confirmLabel, action) {
     }, 3000));
 }
 
+function fmtDur(s) {
+    const r = Math.round(s);
+    return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`;
+}
+
+function isDarkTheme() {
+    const t = document.documentElement.dataset.theme;
+    return t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches);
+}
+
+// --- sound & install prompt -------------------------------------------------
+
+const soundBtn = $('btn-sound');
+const soundToggleEl = $('sound-toggle');
+function syncSoundUI() {
+    const on = isSoundOn();
+    soundBtn.dataset.on = on ? '1' : '0';
+    soundBtn.setAttribute('aria-label', `提示音：${on ? '开' : '关'}`);
+    soundToggleEl.checked = on;
+    $('bb-sound').style.opacity = on ? '1' : '.42';
+}
+function toggleSound() {
+    const next = !isSoundOn();
+    setSoundOn(next);
+    if (next) { unlockSound(); cueTick(); }
+    syncSoundUI();
+    toast(next ? '提示音已开启' : '提示音已静音');
+}
+soundBtn.onclick = toggleSound;
+$('bb-sound').onclick = toggleSound;
+soundToggleEl.onchange = () => {
+    setSoundOn(soundToggleEl.checked);
+    if (soundToggleEl.checked) { unlockSound(); cueTick(); }
+    syncSoundUI();
+};
+syncSoundUI();
+addEventListener('pointerdown', () => unlockSound(), { once: true, passive: true });
+
+let installPrompt = null;
+addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    installPrompt = e;
+    $('btn-install').hidden = false;
+    $('btn-data-install').hidden = false;
+});
+addEventListener('appinstalled', () => {
+    installPrompt = null;
+    $('btn-install').hidden = true;
+    $('btn-data-install').hidden = true;
+    toast('已安装到主屏幕');
+});
+async function triggerInstall() {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    await installPrompt.userChoice.catch(() => {});
+    installPrompt = null;
+    $('btn-install').hidden = true;
+    $('btn-data-install').hidden = true;
+}
+$('btn-install').onclick = triggerInstall;
+$('btn-data-install').onclick = triggerInstall;
+
 // --- state ------------------------------------------------------------------
 
-const UNIT_LABEL = ['g', 'oz'];
 const TIMER_KEY_LABEL = ['开始计时', '暂停', '继续'];
+const FLAVOR_PRESETS = ['花香', '柑橘', '莓果', '热带水果', '焦糖', '黑巧', '坚果', '茶感', '蜂蜜', '酒香', '干净', '醇厚'];
 
 let live = false;
 let lastGrams = 0;
+let lastFlowGps = 0;
 let lastTimerMs = 0;
 let lastTimerState = 0;
 let targetHit = false;
 let calDone = { zero: false, span: false };
+let lastStageIdx = -1;
+let lastTickSec = -1;
 
 const chart = new ScaleChart($('chart'));
 
@@ -125,19 +187,28 @@ const chart = new ScaleChart($('chart'));
 function setLive(v) {
     live = v;
     $('bezel').classList.toggle('live', v);
+    $('bezel').classList.toggle('demo', v && sim.active);
     for (const id of ['btn-tare', 'btn-long', 'btn-weigh', 'btn-sleep',
-                      'btn-calzero', 'btn-calspan']) {
+                      'btn-enter-focus', 'btn-calzero', 'btn-calspan']) {
         $(id).disabled = !v;
     }
-    document.querySelectorAll('.seg button').forEach(b => b.disabled = !v);
+    document.querySelectorAll('.seg:not(#seg-theme) button').forEach(b => b.disabled = !v);
     $('btn-reset').disabled = !(v && lastTimerState !== 0);
     $('cal-off').hidden = v;
+    $('sim-dock').hidden = !sim.active;
     if (!v && brewOn) { brewOn = false; applyFocus(); }
+    if (!v) {
+        setTxt($('live-prog-txt'), '–');
+        setCss($('live-prog-bar'), 'width', '0%');
+        setTxt($('live-flow-txt'), '0.0 g/s');
+        setCss($('live-flow-bar'), 'width', '0%');
+        setTxt($('cal-live-w'), '–');
+        setTxt($('cal-live-stable'), '未连接');
+        setTxt($('cal-live-tilt'), '倾角 –');
+    }
     keepScreen(v);
 }
 
-// keep the phone awake while connected — hands are wet mid-brew.
-// The lock auto-releases when the tab hides; re-acquire on return.
 let wakeLock = null;
 async function keepScreen(on) {
     if (!('wakeLock' in navigator)) return;
@@ -152,6 +223,103 @@ async function keepScreen(on) {
     }
 }
 
+// --- recipe coach & live meters ---------------------------------------------
+
+let customRecipes = loadCustomRecipes();
+let curRecipeId = localStorage.getItem('curRecipe') || 'free';
+let curResolved = null;
+
+function activeRecipeObj() {
+    return getRecipe(curRecipeId, customRecipes);
+}
+
+function syncRecipeGuide() {
+    const rec = activeRecipeObj();
+    const dose = doseVal();
+    const tgt = targetG();
+    curResolved = resolveStages(rec, dose, tgt);
+
+    const pick = $('recipe-pick');
+    const isFree = !curResolved.stages.length;
+    pick.classList.toggle('empty', isFree);
+    setTxt($('recipe-pick-name'), rec.name);
+    if (isFree) {
+        setTxt($('recipe-pick-sub'), '选择分段注水引导');
+        chart.setGuide(null);
+        $('chip-guide').hidden = true;
+        $('guide-banner').hidden = true;
+    } else {
+        const iceInfo = curResolved.iceG > 0
+            ? `冰 ${curResolved.iceG}g + 水 ${curResolved.waterTargetG}g`
+            : `${curResolved.stages.length} 段 · ${Math.round(curResolved.waterTargetG)}g`;
+        setTxt($('recipe-pick-sub'), `${iceInfo} · ${fmtDur(curResolved.totalS)}`);
+        chart.setGuide(recipeCurve(curResolved));
+        $('chip-guide').hidden = false;
+        $('guide-banner').hidden = false;
+        updateGuideBanner(lastTimerMs / 1000, lastGrams, lastTimerState);
+    }
+}
+
+function updateGuideBanner(elapsedS, grams, timerState) {
+    if (!curResolved || !curResolved.stages.length) return;
+    const st = activeStage(curResolved, elapsedS, grams);
+    const pill = $('gb-stage');
+    pill.textContent = st.stage ? st.stage.label : '准备就绪';
+    pill.classList.toggle('hold', st.status === 'hold' || st.status === 'drawdown');
+
+    const iceEl = $('gb-ice');
+    iceEl.textContent = curResolved.iceG > 0
+        ? `先在下壶放 ${curResolved.iceG} g 冰块并去皮，以下为热水注水量`
+        : '';
+
+    if (timerState === 0) {
+        setTxt($('gb-cd'), `总时长 ${fmtDur(curResolved.totalS)}`);
+    } else if (st.status === 'done') {
+        setTxt($('gb-cd'), '冲煮完成');
+    } else if (st.nextStage) {
+        setTxt($('gb-cd'), `${st.countdownS}s 后 → ${st.nextStage.label}`);
+    } else {
+        setTxt($('gb-cd'), `收尾剩余 ${st.countdownS}s`);
+    }
+
+    const rem = st.weightRemainingG;
+    setTxt($('gb-target'), st.stage
+        ? (rem > 0.5 && !st.stage.isDrawdown
+            ? `本段目标 ${st.stage.targetG} g (还差 ${rem.toFixed(1)} g)`
+            : `本段 ${st.stage.targetG} g ✓`)
+        : '');
+    setTxt($('gb-tip'), st.stage?.tip || '');
+
+    const stepsBox = $('gb-steps');
+    if (stepsBox.childElementCount !== curResolved.stages.length) {
+        stepsBox.innerHTML = curResolved.stages.map(() => '<i></i>').join('');
+    }
+    const bars = stepsBox.children;
+    for (let i = 0; i < bars.length; i++) {
+        bars[i].className = i < st.stageIdx ? 'done' : i === st.stageIdx ? 'cur' : '';
+    }
+
+    // Acoustic stage cues while timer is running
+    if (live && timerState === 1) {
+        if (lastStageIdx !== -1 && st.stageIdx > lastStageIdx) {
+            cueStage();
+            buzz(18);
+        }
+        lastStageIdx = st.stageIdx;
+        if (st.nextStage && st.countdownS >= 1 && st.countdownS <= 3) {
+            if (lastTickSec !== st.countdownS) {
+                lastTickSec = st.countdownS;
+                cueTick();
+            }
+        } else {
+            lastTickSec = -1;
+        }
+    } else if (timerState === 0) {
+        lastStageIdx = -1;
+        lastTickSec = -1;
+    }
+}
+
 // --- snapshot -> UI ----------------------------------------------------------
 
 function segSet(seg, v) {
@@ -162,33 +330,34 @@ function segSet(seg, v) {
 }
 
 function showFrame(m, tMs) {
-    Screen.update(m);                     // canvas mirror
+    Screen.update(m);
+    screenDirtyUntil = performance.now() + 300;
     const s = m.snap;
-    // timer (re)start anchors the ghost curve's t=0 on the live x axis
     const timerRestarted = s.timerState === 1 &&
         (lastTimerState !== 1 || s.timerMs < lastTimerMs);
     lastGrams = s.grams;
+    lastFlowGps = s.flowGps;
     lastTimerMs = s.timerMs;
     lastTimerState = s.timerState;
     chart.push(tMs, s.grams, s.flowGps);
-    // project t=0 backwards — covers reconnecting mid-brew too
-    if (timerRestarted)
+    if (timerRestarted) {
         chart.ghostBase = chart.secOf(tMs) - s.timerMs / 1000;
+    }
 
-    const dose = doseVal(), tgt = targetG();
-    // the buzz is the point of this alert — keep it ahead of the
-    // hidden-tab early return so it still fires off-screen
-    if (s.timerState === 1 && !targetHit && tgt > 0 && s.grams >= tgt) {
+    const dose = doseVal();
+    const rawTgt = targetG();
+    const waterTgt = curResolved?.stages?.length ? curResolved.waterTargetG : rawTgt;
+
+    if (s.timerState === 1 && !targetHit && waterTgt > 0 && s.grams >= waterTgt) {
         targetHit = true;
         buzz([40, 60, 40]);
-        toast(`达到目标 ${Math.round(tgt)} g`);
+        cueTarget();
+        toast(`达到目标 ${Math.round(waterTgt)} g`);
     }
     if (s.timerState === 0) targetHit = false;
 
-    recorder.onFrame(m, tMs);             // recording never pauses
-    autoTimer(s, tMs);                    // nor does the pour auto-timer
-    // Everything below is DOM work — pointless while hidden. The chart
-    // keeps buffering (its own redraw is gated); one flush on return.
+    recorder.onFrame(m, tMs);
+    autoTimer(s, tMs);
     if (document.hidden) return;
 
     // instrument strip
@@ -219,37 +388,66 @@ function showFrame(m, tMs) {
     setTxt($('cal-chip'), s.calibrated ? '已校准' : '未校准');
     setCls($('cal-chip'), `chip ${s.calibrated ? 'ok' : 'warn'}`);
 
-    // keys / segments reflect the frame — the device is the source of truth
-    setTxt($('btn-long'), TIMER_KEY_LABEL[s.timerState] || '开始计时');
+    // calibration live monitor
+    if (curPage === 'cal') {
+        setTxt($('cal-live-w'), `${s.grams.toFixed(1)} ${s.unit ? 'oz' : 'g'}`);
+        setTxt($('cal-live-stable'), s.stable ? '● 读数稳定' : '○ 变动中');
+        setTxt($('cal-live-tilt'), `倾角 ${tilt.toFixed(1)}°`);
+    }
+
+    // keys / segments reflect the frame
+    setTxt($('btn-long-lbl'), TIMER_KEY_LABEL[s.timerState] || '开始计时');
+    $('btn-long').dataset.state = String(s.timerState);
     $('btn-reset').disabled = !(live && s.timerState !== 0);
     segSet($('seg-mode'), s.mode);
     segSet($('seg-unit'), s.unit);
 
-    setTxt($('v-ratio'),
-           dose > 0 ? `1 : ${(s.grams / dose).toFixed(1)}` : '–');
+    setTxt($('v-ratio'), dose > 0 ? `1 : ${(s.grams / dose).toFixed(1)}` : '–');
 
-    // brew focus view — the big numbers mirror what the LCD shows
+    // live meters inside brew setup card
+    if (waterTgt > 0) {
+        const pct = Math.max(0, Math.min(100, (s.grams / waterTgt) * 100));
+        const rem = waterTgt - s.grams;
+        setCss($('live-prog-bar'), 'width', `${pct.toFixed(1)}%`);
+        $('live-prog-bar').classList.toggle('full', s.grams >= waterTgt);
+        setTxt($('live-prog-txt'), rem > 0.2
+            ? `${Math.round(pct)}% · 还差 ${rem.toFixed(1)} g`
+            : `已达标 +${Math.abs(rem).toFixed(1)} g`);
+    } else {
+        setTxt($('live-prog-txt'), '–');
+        setCss($('live-prog-bar'), 'width', '0%');
+    }
+    const flowPct = Math.max(0, Math.min(100, (Math.max(0, s.flowGps) / 12) * 100));
+    setCss($('live-flow-bar'), 'width', `${flowPct.toFixed(1)}%`);
+    setTxt($('live-flow-txt'), `${s.flowGps.toFixed(1)} g/s`);
+
+    updateGuideBanner(s.timerMs / 1000, s.grams, s.timerState);
+
+    // brew focus view — auto while brewing, or manual anytime via double-tap / F / button
     const brewing = live && (s.timerState === 1 || s.timerState === 2);
     if (brewing !== brewOn) {
         brewOn = brewing;
         if (!brewing) { focusDismissed = false; focusManual = false; }
         applyFocus();
     }
-    if (brewing) {
+    if (document.body.classList.contains('focus')) {
         setTxt($('bb-time'), fmtDur(s.timerMs / 1000));
         setTxt($('bb-w'), s.grams.toFixed(1));
         setTxt($('bb-f'), s.flowGps.toFixed(1));
         setTxt($('bb-r'), dose > 0 ? `1:${(s.grams / dose).toFixed(1)}` : '–');
+        setCss($('bb-flow-fill'), 'width', `${flowPct.toFixed(1)}%`);
         const prog = $('bb-bar');
-        if (tgt <= 0) {
+        if (waterTgt <= 0) {
             setTxt($('bb-target'), '');
+            setTxt($('bb-delta'), '');
             setCss(prog, 'width', '0%');
             prog.classList.remove('full');
         } else {
-            setTxt($('bb-target'), `目标 ${Math.round(tgt)} g`);
-            setCss(prog, 'width',
-                `${Math.min(100, s.grams / tgt * 100).toFixed(1)}%`);
-            prog.classList.toggle('full', s.grams >= tgt);
+            const rem = waterTgt - s.grams;
+            setTxt($('bb-target'), `目标 ${Math.round(waterTgt)} g`);
+            setTxt($('bb-delta'), rem > 0.2 ? `还差 ${rem.toFixed(1)} g` : `+${Math.abs(rem).toFixed(1)} g ✓`);
+            setCss(prog, 'width', `${Math.min(100, Math.max(0, s.grams / waterTgt * 100)).toFixed(1)}%`);
+            prog.classList.toggle('full', s.grams >= waterTgt);
         }
     }
 
@@ -257,28 +455,35 @@ function showFrame(m, tMs) {
     recorder.updateStatus(s);
 }
 
-// --- brew focus mode ------------------------------------------------------------
-// The weigh page drops the chrome for a large readout: automatically while
-// the brew timer runs (pref in 数据, dismissible per brew), or manually via
-// a double-tap on the screen mirror.
+// --- brew focus mode --------------------------------------------------------
+
 let brewOn = false, focusDismissed = false, focusManual = false;
 const focusPrefEl = $('focus-toggle');
 focusPrefEl.checked = localStorage.getItem('focus-view') !== '0';
 focusPrefEl.onchange = () =>
     localStorage.setItem('focus-view', focusPrefEl.checked ? '1' : '0');
 
-// double-tap / double-click the bezel toggles focus view
 let lastBezelTap = 0;
 $('bezel').addEventListener('pointerdown', e => {
-    if (e.target.closest('button')) return;         // 连接秤 button inside
+    if (e.target.closest('button')) return;
     const dt = e.timeStamp - lastBezelTap;
     lastBezelTap = dt < 350 ? 0 : e.timeStamp;
     if (dt >= 350) return;
-    focusManual = !focusManual;
+    toggleFocusManual();
+});
+$('btn-enter-focus').onclick = () => {
+    focusManual = true;
     focusDismissed = false;
+    buzz(10);
+    applyFocus();
+};
+function toggleFocusManual() {
+    if (!live) return;
+    focusManual = !focusManual;
+    focusDismissed = !focusManual;
     if (focusManual) buzz(10);
     applyFocus();
-});
+}
 
 function applyFocus() {
     const on = (focusManual ||
@@ -286,7 +491,15 @@ function applyFocus() {
                && curPage === 'weigh';
     if (document.body.classList.contains('focus') === on) return;
     document.body.classList.toggle('focus', on);
-    // the layout changed — re-measure the plot
+    if (on) {
+        const b = beanCache.find(x => x.id === curBean);
+        setTxt($('bb-bean'), b ? b.name : (curResolved?.stages?.length ? curResolved.name : ''));
+        setTxt($('bb-time'), fmtDur(lastTimerMs / 1000));
+        setTxt($('bb-w'), lastGrams.toFixed(1));
+        setTxt($('bb-f'), lastFlowGps.toFixed(1));
+    } else {
+        screenDirtyUntil = performance.now() + 400;
+    }
     requestAnimationFrame(() => {
         const el = $('chart');
         if (chart.visible && el.clientWidth && el.clientHeight)
@@ -298,10 +511,15 @@ $('bb-exit').onclick = () => {
     focusManual = false;
     applyFocus();
 };
+$('bb-fs').onclick = () => {
+    if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+        document.exitFullscreen?.().catch(() => {});
+    }
+};
 
-// auto-timer: pour evidence (sustained positive flow) while the timer is
-// idle starts it — brewing without the timer records nothing. Re-arms
-// only after ~2 s of quiet flow so post-reset slosh can't re-fire.
+// auto-timer on pour
 let pourOnAt = null, pourArmed = true, pourQuietAt = null;
 function autoTimer(s, tMs) {
     if (!pourArmed) {
@@ -326,16 +544,14 @@ function autoTimer(s, tMs) {
     }
 }
 
-// empty-chart hint — offline invite, or "waiting" while live with no data
 function updateChartHint() {
     const el = $('chart-empty');
     if (chart.x.length) { el.hidden = true; return; }
     el.hidden = false;
-    setTxt(el, live ? '等待数据…' : '连接秤后显示实时曲线');
+    setTxt(el, live ? '等待数据…' : '连接秤或点击「体验模拟秤」显示实时曲线');
 }
 function clearChart() { chart.clear(); updateChartHint(); }
 
-// screen-reader summary, at most once per second
 setInterval(() => {
     const el = $('sr-live');
     if (!live || document.hidden) { setTxt(el, ''); return; }
@@ -345,15 +561,26 @@ setInterval(() => {
         `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`);
 }, 1000);
 
-// --- commands ----------------------------------------------------------------
+// --- commands & simulator ---------------------------------------------------
 
-// proto opcodes — components/scale_proto/proto.hpp
 const OP = {
     tare: 1, timerToggle: 2, timerReset: 3, mode: 4, unit: 5,
     calZero: 6, calSpan: 7, sleep: 8,
 };
 
+const sim = new ScaleSim({
+    onFrame: (m, t) => showFrame(m, t),
+    onStatus: kind => {
+        if (kind === 'demo') setConn('demo');
+        else if (!link.connected && link.status === 'idle') setConn('idle');
+    },
+});
+
 function cmd(op, arg = 0) {
+    if (sim.active) {
+        sim.handleCommand(op, arg);
+        return Promise.resolve();
+    }
     return link.send(Screen.encodeCommand(op, arg))
         .catch(() => toast('指令未送达，正在重连'));
 }
@@ -362,20 +589,16 @@ $('btn-tare').onclick = () => { buzz(12); cmd(OP.tare); };
 $('btn-long').onclick = () => { buzz(20); cmd(OP.timerToggle); };
 $('btn-reset').onclick = () => { buzz([10, 40, 10]); cmd(OP.timerReset); };
 
-// disabled controls say nothing — a tap while offline points at the header's
-// connect button instead of feeling broken (pointer-events are off on the
-// buttons themselves, so the container is the hit target)
 $('page-weigh').addEventListener('pointerdown', e => {
     if (live) return;
     if (!e.target.closest('.keys, .segrow, #btn-weigh')) return;
-    toast('先连接秤 — 右上角');
+    toast('先连接秤或启动模拟秤');
     const b = $('btn-ble');
     b.classList.remove('nudge'); void b.offsetWidth; b.classList.add('nudge');
 });
 $('btn-sleep').onclick = () =>
-    armConfirm($('btn-sleep'), '确认关机？', () => cmd(OP.sleep));
+    armConfirm($('btn-sleep'), sim.active ? '退出模拟？' : '确认关机？', () => cmd(OP.sleep));
 
-// segmented controls — mode toggles (OP.mode), unit takes arg 0/1
 $('seg-mode').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b || b.disabled) return;
@@ -387,7 +610,55 @@ $('seg-unit').addEventListener('click', e => {
     if (b.getAttribute('aria-checked') !== 'true') cmd(OP.unit, +b.dataset.v);
 });
 
-// calibration wizard — step 1 then step 2, ✓ after each send resolves
+// simulator controls
+let simRate = 5.5;
+const simPourBtn = $('sim-pour');
+const setSimPour = on => {
+    if (!sim.active) return;
+    sim.setPouring(on, simRate);
+    simPourBtn.classList.toggle('pouring', on);
+};
+simPourBtn.addEventListener('pointerdown', e => { e.preventDefault(); setSimPour(true); });
+addEventListener('pointerup', () => setSimPour(false));
+addEventListener('pointercancel', () => setSimPour(false));
+
+document.querySelectorAll('[data-simrate]').forEach(b => {
+    b.onclick = () => {
+        simRate = Number(b.dataset.simrate);
+        document.querySelectorAll('[data-simrate]').forEach(x => x.classList.toggle('on', x === b));
+        if (sim.manualPour) sim.setPouring(true, simRate);
+    };
+});
+$('sim-auto').onclick = () => {
+    if (!sim.active) return;
+    const tgt = (curResolved?.stages?.length ? curResolved.waterTargetG : targetG()) || 240;
+    const stages = curResolved?.stages?.length ? curResolved.stages : null;
+    if (!chartToggle.checked) { chartToggle.checked = true; applyChartVis(); }
+    sim.startScriptedBrew({ targetG: tgt, stages });
+    toast(stages ? `演示：${curResolved.name}` : '演示：三段 V60 手冲');
+};
+$('sim-cup').onclick = () => {
+    if (!sim.active) return;
+    const on = sim.toggleCup();
+    $('sim-cup').textContent = on ? '移杯' : '放杯';
+};
+$('sim-speed').onclick = () => {
+    const next = sim.speed === 1 ? 3 : 1;
+    sim.setSpeed(next);
+    $('sim-speed').textContent = `${next}×`;
+};
+$('sim-exit').onclick = () => sim.stop();
+
+function startDemo() {
+    if (link.connected) link.disconnect();
+    switchPage('weigh');
+    sim.start();
+    toast('已进入虚拟模拟秤：按住注水或点击「演示冲煮」');
+}
+$('btn-demo').onclick = startDemo;
+$('btn-data-demo').onclick = startDemo;
+
+// calibration wizard
 function calStepDone() {
     const z = $('step-zero'), sp = $('step-span');
     z.classList.toggle('done', calDone.zero);
@@ -397,36 +668,54 @@ function calStepDone() {
 }
 $('btn-calzero').onclick = async () => {
     try {
-        await link.send(Screen.encodeCommand(OP.calZero, 0));
+        await cmd(OP.calZero, 0);
         calDone.zero = true;
         calStepDone();
+        cueTick();
         toast('零点已记录');
     } catch { toast('指令未送达，正在重连'); }
 };
 $('btn-calspan').onclick = async () => {
     try {
-        await link.send(Screen.encodeCommand(OP.calSpan,
-            Math.round(parseFloat($('cal-mass').value || '100') * 100)));
+        await cmd(OP.calSpan, Math.round(parseFloat($('cal-mass').value || '100') * 100));
         calDone.span = true;
         calStepDone();
+        cueSave();
         toast('校准完成');
     } catch { toast('指令未送达，正在重连'); }
 };
-
-addEventListener('keydown', e => {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (beanSheet.open) return;
-    if (!$('scan-ov').hidden) return;         // scanner has the keyboard
-    const t = e.target;
-    if (t.closest('input, select, textarea') || t.isContentEditable) return;
-    if (!live) return;
-    if (e.key === 't') cmd(OP.tare);
-    else if (e.key === 'l') cmd(OP.timerToggle);
-    else if (e.key === 'r') cmd(OP.timerReset);
-    else if (e.key === 'm') cmd(OP.mode);
+document.querySelectorAll('[data-calmass]').forEach(b => {
+    b.onclick = () => { $('cal-mass').value = b.dataset.calmass; buzz(6); };
 });
 
-// --- bluetooth link -----------------------------------------------------------
+// global keyboard shortcuts
+addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (!$('scan-ov').hidden) return;
+    const t = e.target;
+    if (t.closest('input, select, textarea') || t.isContentEditable) return;
+    if (e.key === '?') {
+        e.preventDefault();
+        $('shortcuts-sheet').showModal();
+        return;
+    }
+    if (!live) return;
+    if (e.key === 't' || e.key === 'T') cmd(OP.tare);
+    else if (e.key === 'l' || e.key === 'L') cmd(OP.timerToggle);
+    else if (e.key === 'r' || e.key === 'R') cmd(OP.timerReset);
+    else if (e.key === 'm' || e.key === 'M') cmd(OP.mode);
+    else if ((e.key === 'f' || e.key === 'F') && curPage === 'weigh') toggleFocusManual();
+    else if (e.code === 'Space' && sim.active && curPage === 'weigh') {
+        e.preventDefault();
+        if (!e.repeat) setSimPour(true);
+    }
+});
+addEventListener('keyup', e => {
+    if (e.code === 'Space' && sim.active) setSimPour(false);
+});
+
+// --- bluetooth link ---------------------------------------------------------
 
 const bleBtn = $('btn-ble');
 const offMsg = $('off-msg');
@@ -437,9 +726,17 @@ function setConn(kind) {
     bleBtn.classList.remove('arming');
     delete bleBtn.dataset.armed;
     offBtn.hidden = true;
+    $('btn-demo').hidden = true;
     switch (kind) {
     case 'live':
         bleBtn.textContent = '已连接';
+        bleBtn.disabled = false;
+        offMsg.textContent = '';
+        setLive(true);
+        clearChart();
+        break;
+    case 'demo':
+        bleBtn.textContent = '模拟秤';
         bleBtn.disabled = false;
         offMsg.textContent = '';
         setLive(true);
@@ -460,14 +757,16 @@ function setConn(kind) {
     case 'unsupported':
         bleBtn.textContent = '浏览器不支持蓝牙';
         bleBtn.disabled = true;
-        offMsg.textContent = '此浏览器不支持 Web 蓝牙，请用 Chrome 或 Edge 打开';
+        offMsg.textContent = '此浏览器不支持 Web 蓝牙，可用 Chrome / Edge 或先体验模拟秤';
+        $('btn-demo').hidden = false;
         setLive(false);
         break;
-    default: // idle
+    default:
         bleBtn.textContent = '连接秤';
         bleBtn.disabled = false;
         offMsg.textContent = '秤未连接';
         offBtn.hidden = false;
+        $('btn-demo').hidden = false;
         setLive(false);
     }
     updateChartHint();
@@ -477,43 +776,46 @@ const link = new ScaleLink({
     bluetooth: navigator.bluetooth,
     uuids: Screen.bleUuids(),
     onFrame: (bytes, t) => {
+        if (sim.active) sim.stop();
         const m = Screen.decodeFrame(new Uint8Array(
             bytes.buffer, bytes.byteOffset, bytes.byteLength));
         if (m) showFrame(m, t);
     },
-    onStatus: kind => setConn(kind),
+    onStatus: kind => {
+        if (!sim.active) setConn(kind);
+    },
 });
 
 async function connectOrDisconnect() {
+    if (sim.active) {
+        armConfirm(bleBtn, '退出模拟？', () => sim.stop());
+        return;
+    }
     if (link.connected || link.status === 'reconnecting') {
         armConfirm(bleBtn, '断开连接？', () => link.disconnect());
         return;
     }
     try { await link.connect(); }
-    catch { /* 用户取消或失败 — status 已回到 idle */ }
+    catch { /* cancelled or failed */ }
 }
 bleBtn.onclick = connectOrDisconnect;
-offBtn.onclick = connectOrDisconnect;
+offBtn.onclick = () => {
+    if (sim.active) sim.stop();
+    connectOrDisconnect();
+};
 
-// permitted devices reconnect on their own when supported
 link.autoConnect();
 
-// Chrome drops advertisement watches while the window is hidden —
-// re-arm the reconnect when we come back. Frames kept streaming while
-// hidden, so the chart needs one flush to show the buffered points.
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
     link.resume();
     keepScreen(live);
+    screenDirtyUntil = performance.now() + 400;
     if (chart.visible) chart.redraw();
 });
 addEventListener('focus', () => link.resume());
 
-// --- recording ------------------------------------------------------------------
-// Bound to the brew timer (snap.timerState: 0 idle, 1 running, 2 paused),
-// in any mode. frames[] keeps the raw decoded frames for the jsonl
-// download; on stop() the data is folded into a compact brew row whose
-// t[] is timer time — paused intervals never appear on the curve.
+// --- recording --------------------------------------------------------------
 
 const recStatus = $('rec-status');
 const recTxt = $('rec-txt');
@@ -523,12 +825,10 @@ const recorder = {
     onFrame(m, t) {
         const s = m.snap;
         if (!this.on) {
-            // covers page open / reconnect mid-brew as well
             if (s.timerState === 1 || s.timerState === 2) this.start();
         } else if (s.timerState === 0) {
             this.stop();
         } else if (s.timerMs < this.lastTimerMs) {
-            // missed the reset+restart — save the old one, start anew
             this.stop();
             this.start();
         }
@@ -553,18 +853,16 @@ const recorder = {
         } else if (!this.frames.length) {
             $('rec-info').textContent = '';
         }
-        saveBrew(this.frames, this.startedAt)
+        saveBrew(this.frames, this.startedAt, sim.active)
             .catch(e => toast(`保存失败：${e.message || e}`));
     },
-    // chart-head status — called on every frame
     updateStatus(s) {
         if (!this.on) {
             setCls(recStatus, '');
             setTxt(recTxt, '计时开始后自动录制');
             return;
         }
-        const ms = s.timerMs;
-        const dur = `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+        const dur = fmtDur(s.timerMs / 1000);
         if (s.timerState === 2) {
             setCls(recStatus, 'paused');
             setTxt(recTxt, `已暂停 ${dur}`);
@@ -583,14 +881,13 @@ $('btn-dl').onclick = () => {
     a.click();
     URL.revokeObjectURL(a.href);
 };
-
 $('btn-clear').onclick = clearChart;
 
-// --- pages (hash routing) -------------------------------------------------------
+// --- pages (hash routing) ---------------------------------------------------
 
 const PAGES = ['weigh', 'beans', 'cal', 'data'];
 let curPage = 'weigh';
-const scrollMem = {};               // per-page scroll offset
+const scrollMem = {};
 function switchPage(name) {
     if (!PAGES.includes(name)) name = 'weigh';
     scrollMem[curPage] = scrollY;
@@ -602,6 +899,8 @@ function switchPage(name) {
         if (on) a.setAttribute('aria-current', 'page');
         else a.removeAttribute('aria-current');
     });
+    if (name === 'weigh') screenDirtyUntil = performance.now() + 400;
+    if (name === 'data') refreshCacheStats();
     requestAnimationFrame(() => scrollTo(0, scrollMem[name] ?? 0));
     applyFocus();
     if (location.hash !== `#${name}`) location.hash = name;
@@ -609,7 +908,7 @@ function switchPage(name) {
 addEventListener('hashchange', () => switchPage(location.hash.slice(1)));
 switchPage(location.hash.slice(1) || 'weigh');
 
-// --- brew library ----------------------------------------------------------------
+// --- brew setup + library ---------------------------------------------------
 
 const doseIn = $('dose');
 const ratioIn = $('ratio');
@@ -618,14 +917,13 @@ function doseVal() { return parseFloat(doseIn.value) || 0; }
 function ratioVal() { return parseFloat(ratioIn.value) || 0; }
 function targetG() { return doseVal() * ratioVal(); }
 
-// bean selection persists across reloads (a stray "" = 不选豆子)
 let curBean = localStorage.getItem('curBean');
 curBean = curBean ? +curBean : null;
 const curBeanId = () => curBean;
 
 function syncBeanPick() {
     const b = beanCache.find(b => b.id === curBean);
-    if (curBean !== null && !b) curBean = null;      // bean was deleted
+    if (curBean !== null && !b) curBean = null;
     $('bean-pick').classList.toggle('empty', !b);
     $('bean-pick-name').textContent = b ? b.name : '选择豆子';
     $('bean-pick-sub').textContent =
@@ -644,13 +942,19 @@ function updateTarget() {
     const t = targetG();
     $('v-target').textContent = t > 0 ? String(Math.round(t)) : '–';
     chart.setTarget(t > 0 ? t : null);
+    chart.setDose(doseVal());
+    syncRecipeGuide();
 }
 
-// a bean's own defaults ride along with the selection
 function applyBeanDefaults() {
     const b = beanCache.find(b => b.id === curBean);
     if (b?.dose) { doseIn.value = b.dose; doseChanged(); }
     if (b?.ratio) { ratioIn.value = b.ratio; ratioChanged(); }
+    if (b?.recipeId) {
+        curRecipeId = b.recipeId;
+        localStorage.setItem('curRecipe', curRecipeId);
+        syncRecipeGuide();
+    }
 }
 
 function selectBean(id) {
@@ -673,8 +977,7 @@ $('btn-weigh').onclick = () => {
     buzz(10);
 };
 
-// −/+ steppers: tap for one step, press-and-hold repeats. Pointer events
-// only; Enter/Space on a focused button still fires click → one step.
+// −/+ steppers
 addEventListener('pointerdown', e => {
     const b = e.target.closest('.stepper button[data-step]');
     if (!b) return;
@@ -690,8 +993,6 @@ addEventListener('pointerdown', e => {
     };
     tick(); buzz(6);
     let iv = 0, n = 0;
-    // hold: 400 ms pause → ~11 steps/s, accelerating to ~29/s past ~1.3 s —
-    // cal-mass 100→200 g goes from ~8 s to ~4 s while taps stay precise
     const t = setTimeout(() => {
         iv = setInterval(() => {
             tick();
@@ -703,9 +1004,6 @@ addEventListener('pointerdown', e => {
     addEventListener('pointercancel', up, { once: true });
 });
 
-// typed (not stepped) values can sit outside min/max — clamp on commit.
-// Capture phase so the clamp lands before the field's own change handler
-// reads the value.
 addEventListener('change', e => {
     const inp = e.target;
     if (!inp.matches?.('input[type=number]')) return;
@@ -717,49 +1015,64 @@ addEventListener('change', e => {
     if (c !== v) inp.value = String(c);
 }, true);
 
-async function saveBrew(frames, startedAt) {
-    if (frames.length < 10) return;         // taps/blips aren't brews
+const autoTastingEl = $('autotasting-toggle');
+autoTastingEl.checked = localStorage.getItem('auto-tasting') !== '0';
+autoTastingEl.onchange = () =>
+    localStorage.setItem('auto-tasting', autoTastingEl.checked ? '1' : '0');
+
+async function saveBrew(frames, startedAt, isDemo = false) {
+    if (frames.length < 10) return;
     const curves = recordedCurves(frames);
     const { t, w } = curves;
+    const b = beanCache.find(x => x.id === curBeanId());
     const brew = {
         beanId: curBeanId(),
         date: new Date(startedAt).toISOString(),
         durationS: +t[t.length - 1].toFixed(1),
         dose: doseVal(),
         liquid: +w[w.length - 1].toFixed(1),
-        rating: 0, fav: false, ...curves,
+        rating: 0, fav: false,
+        tempC: b?.tempC || '',
+        grind: b?.grind || '',
+        brewer: b?.brewer || '',
+        recipeId: curRecipeId !== 'free' ? curRecipeId : '',
+        ...curves,
     };
-    await DB.brews.add(brew);
+
+    if (isDemo) {
+        $('rec-info').textContent = `模拟完成 ${brew.liquid} g，用时 ${fmtDur(brew.durationS)}`;
+        if (autoTastingEl.checked) openTasting(brew, true);
+        return;
+    }
+
+    const newId = await DB.brews.add(brew);
+    brew.id = newId;
     let beanTxt = '';
-    if (brew.beanId !== null) {
-        const b = (await DB.beans.list()).find(b => b.id === brew.beanId);
-        if (b) {
-            beanTxt = `，归入 ${b.name}`;
-            if (b.dose !== brew.dose || b.ratio !== ratioVal()) {
-                b.dose = brew.dose;
-                if (ratioVal()) b.ratio = ratioVal();
-                await DB.beans.update(b);
-            }
+    if (b) {
+        beanTxt = `，归入 ${b.name}`;
+        let dirty = false;
+        if (b.dose !== brew.dose || b.ratio !== ratioVal()) {
+            b.dose = brew.dose;
+            if (ratioVal()) b.ratio = ratioVal();
+            dirty = true;
         }
+        if (b.remainingG > 0 && brew.dose > 0) {
+            b.remainingG = Math.max(0, +(b.remainingG - brew.dose).toFixed(1));
+            dirty = true;
+        }
+        if (dirty) await DB.beans.update(b);
     }
     $('rec-info').textContent =
         `已保存 ${brew.liquid} g，用时 ${fmtDur(brew.durationS)}${beanTxt}`;
+    cueSave();
     toast('冲煮记录已保存');
-    renderBeans();
-}
-
-function fmtDur(s) {
-    // round first — splitting floor/round across the minute boundary shows
-    // "1:00" for ~0.5 s at 119.5–120 s
-    const r = Math.round(s);
-    return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`;
+    await renderBeans();
+    if (autoTastingEl.checked) openTasting(brew, false);
 }
 
 let beanCache = [], brewCache = [];
 const openBeans = new Set(), openBrews = new Set();
-
-const esc = s => String(s ?? '').replace(/[&<>"]/g,
-    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let favOnly = false;
 
 function beanName(id) {
     const b = beanCache.find(b => b.id === id);
@@ -774,8 +1087,6 @@ function stars(rating, id) {
     return h + '</span>';
 }
 
-// tiny weight-curve silhouette — the pour's shape at a glance, capped at
-// ~60 svg points so a long brew doesn't bloat the accordion's innerHTML
 function sparkline(w) {
     const ws = w.w || [], n = ws.length;
     if (n < 4) return '';
@@ -786,19 +1097,50 @@ function sparkline(w) {
     return `<svg class="spark" viewBox="0 0 44 20" aria-hidden="true"><polyline points="${pts.join(' ')}"/></svg>`;
 }
 
+function freshnessBadge(roastDate) {
+    if (!roastDate) return '';
+    const d = Date.parse(roastDate);
+    if (isNaN(d)) return '';
+    const days = Math.floor((Date.now() - d) / 86400000);
+    if (days < 0 || days > 365) return '';
+    const cls = days <= 3 ? 'resting' : days <= 35 ? '' : 'old';
+    return `<span class="fresh-badge ${cls}">${days <= 3 ? `养豆 ${days}天` : `${days}天`}</span>`;
+}
+
+function invBadge(b) {
+    if (!(b.bagWeight > 0) && !(b.remainingG > 0)) return '';
+    const bag = b.bagWeight || b.remainingG;
+    const rem = b.remainingG ?? bag;
+    const pct = Math.max(0, Math.min(100, (rem / bag) * 100));
+    return `<span class="inv-bar"><span class="inv-track"><i style="width:${pct.toFixed(0)}%"></i></span>${rem}g</span>`;
+}
+
 function beanCard(b, bs) {
     const id = b ? b.id : 0;
     const open = openBeans.has(id);
+    const recOpts = allRecipes(customRecipes).map(r =>
+        `<option value="${esc(r.id)}"${(b?.recipeId || '') === r.id ? ' selected' : ''}>${esc(r.name)}</option>`
+    ).join('');
     const meta = b ? `
+      <div class="bean-actions-row">
+        <button type="button" class="small primary" data-usebean="${b.id}">去冲煮</button>
+        <span class="spacer"></span>
+        <button type="button" class="textbtn danger-text" data-delbean="${b.id}">删除豆子</button>
+      </div>
       <div class="bean-meta">
         <label>名称<input data-bf="name" data-bid="${b.id}" value="${esc(b.name)}"></label>
         <label>品牌<input data-bf="brand" data-bid="${b.id}" data-sugg="brand" value="${esc(b.brand)}"></label>
         <label>处理法<input data-bf="process" data-bid="${b.id}" data-sugg="process" value="${esc(b.process)}"></label>
         <label>豆种<input data-bf="variety" data-bid="${b.id}" data-sugg="variety" value="${esc(b.variety)}"></label>
         <label>庄园<input data-bf="estate" data-bid="${b.id}" data-sugg="estate" value="${esc(b.estate)}"></label>
+        <label>烘焙日期<input type="date" data-bf="roastDate" data-bid="${b.id}" value="${esc(b.roastDate || '')}"></label>
         <label>默认粉量 g<input type="number" step="0.1" min="0" data-bf="dose" data-bid="${b.id}" value="${b.dose || ''}"></label>
+        <label>总克重 g<input type="number" step="1" min="0" data-bf="bagWeight" data-bid="${b.id}" value="${b.bagWeight || ''}"></label>
+        <label>余量 g<input type="number" step="0.1" min="0" data-bf="remainingG" data-bid="${b.id}" value="${b.remainingG ?? ''}"></label>
+        <label>默认水温 °C<input type="number" step="1" min="50" max="100" data-bf="tempC" data-bid="${b.id}" value="${b.tempC || ''}"></label>
+        <label>默认研磨度<input data-bf="grind" data-bid="${b.id}" value="${esc(b.grind || '')}"></label>
+        <label>绑定配方<select data-bf="recipeId" data-bid="${b.id}"><option value="">不指定</option>${recOpts}</select></label>
         <label class="wide">备注<textarea rows="2" data-bf="note" data-bid="${b.id}">${esc(b.note)}</textarea></label>
-        <button class="textbtn danger-text" data-delbean="${b.id}">删除豆子</button>
       </div>` : '';
     const rows = bs.map(w => `
       <div class="brew ${openBrews.has(w.id) ? 'open' : ''}">
@@ -830,7 +1172,9 @@ function beanCard(b, bs) {
            b.variety && `<span class="meta">${esc(b.variety)}</span>`,
            (b.dose || b.ratio) && `<span class="meta">${
                 b.dose ? `${b.dose}g` : ''}${b.dose && b.ratio ? ' ' : ''}${
-                b.ratio ? `1:${b.ratio}` : ''}</span>`]
+                b.ratio ? `1:${b.ratio}` : ''}</span>`,
+           freshnessBadge(b.roastDate),
+           invBadge(b)]
             .filter(Boolean).join('')
         : '';
     const last = bs.length ? bs[0].date.slice(5, 10) : '';
@@ -865,22 +1209,26 @@ async function renderBeans() {
         return (ai < 0 ? 1e9 : ai) - (bi < 0 ? 1e9 : bi) || a.id - b.id;
     });
     brewCache = await DB.brews.list();
-    brewCache.sort((a, b) => (a.date < b.date ? 1 : -1));   // newest first
+    brewCache.sort((a, b) => (a.date < b.date ? 1 : -1));
     beansLoaded = true;
+    setTxt($('lib-stats'),
+        `${beanCache.length} 支豆子 · ${brewCache.length} 条冲煮 · 约 ${
+            (new Blob([JSON.stringify({ beans: beanCache, brews: brewCache })])
+                .size / 1024).toFixed(0)} KB`);
     paintBeans();
 }
 
-// DOM pass over the cached lists — callers that only changed in-memory
-// state (selection, search, a cached field) skip the IndexedDB round-trip.
 function paintBeans() {
-    if (!beansLoaded) return;    // the in-flight first load paints itself
+    if (!beansLoaded) return;
     syncBeanPick();
     $('bar-move').innerHTML = '<option value="-1">归档到…</option>' +
         '<option value="">未归档</option>' +
         beanCache.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('');
 
-    // hide the search box for tiny libraries — but keep it visible while
-    // it holds an active filter (e.g. a brand-chip tap set it)
+    setTxt($('ov-beans'), String(beanCache.length));
+    setTxt($('ov-brews'), String(brewCache.length));
+    setTxt($('ov-favs'), String(brewCache.filter(w => w.fav).length));
+
     const qEl = $('bean-q'), sortEl = $('bean-sort');
     qEl.hidden = beanCache.length < 4 && !qEl.value;
     sortEl.hidden = beanCache.length < 2;
@@ -888,14 +1236,27 @@ function paintBeans() {
     const q = qEl.value.trim().toLowerCase();
     const hit = b => [b.name, b.brand, b.process, b.variety, b.estate]
         .some(v => v && v.toLowerCase().includes(q));
-    let groups = beanCache.map(b => ({
-        b, bs: brewCache.filter(w => w.beanId === b.id),
-    }));
+
+    // O(N) grouping of brews by beanId
+    const beanIds = new Set(beanCache.map(b => b.id));
+    const byBean = new Map();
+    const loose = [];
+    for (const w of brewCache) {
+        if (favOnly && !w.fav) continue;
+        if (w.beanId !== null && beanIds.has(w.beanId)) {
+            let list = byBean.get(w.beanId);
+            if (!list) { list = []; byBean.set(w.beanId, list); }
+            list.push(w);
+        } else {
+            loose.push(w);
+        }
+    }
+
+    let groups = beanCache.map(b => ({ b, bs: byBean.get(b.id) || [] }));
+    if (favOnly) groups = groups.filter(g => g.bs.length > 0);
     if (q) groups = groups.filter(g =>
         hit(g.b) || g.bs.some(w => w.note?.toLowerCase().includes(q)));
-    const loose = brewCache.filter(w =>
-        w.beanId === null || !beanCache.some(b => b.id === w.beanId));
-    // non-manual sorts — brewCache is newest-first so bs[0] is the latest
+
     const avgRate = g => {
         const r = g.bs.filter(w => w.rating);
         return r.length ? r.reduce((s, w) => s + w.rating, 0) / r.length : -1;
@@ -911,36 +1272,36 @@ function paintBeans() {
     const acc = $('bean-accordion');
     acc.querySelectorAll('.brew-detail').forEach(bd => bd._u?.destroy());
     acc.innerHTML = groups.length === 0
-        ? (q ? '<div class="empty">没有匹配的豆子。</div>'
+        ? (q || favOnly ? '<div class="empty">没有匹配的豆子或冲煮。</div>'
              : '<div class="empty">还没有豆子。添加第一支豆子后，冲煮记录会自动归到它名下。</div>')
         : groups.map(({ b, bs }) => beanCard(b, bs)).join('');
     renderBrandChips();
     pickGhost();
-    setTxt($('lib-stats'),
-        `${beanCache.length} 支豆子 · ${brewCache.length} 条冲煮 · 约 ${
-            (new Blob([JSON.stringify({ beans: beanCache, brews: brewCache })])
-                .size / 1024).toFixed(0)} KB`);
     if (suggFor && !suggFor.isConnected) hideSugg();
 
-    // open brew details need a sized box — mount plots after the DOM exists
     for (const w of brewCache) {
         if (openBrews.has(w.id) && openBeans.has(w.beanId ?? 0)) mountBrewDetail(w);
     }
 }
 
-// comparison overlay: brew id -> other brew id, survives re-renders
+$('filter-fav').onclick = () => {
+    favOnly = !favOnly;
+    $('filter-fav').classList.toggle('on', favOnly);
+    $('filter-fav').setAttribute('aria-pressed', String(favOnly));
+    paintBeans();
+};
+
 const cmpSel = new Map();
 const rawFlowSel = new Set();
 
-function plotBrew(bd, w) {
+function plotBrew(bd, w, phases) {
     const other = brewCache.find(x => x.id === cmpSel.get(w.id));
     const raw = rawFlowSel.has(w.id);
     return brewPlot(bd.querySelector('.bd-curve'), w.t, w.w,
                     raw ? w.f : brewFlow(w), other || null,
-                    raw ? '设备流速' : '拟合流速');
+                    raw ? '设备流速' : '拟合流速', { phases, dose: w.dose });
 }
 
-// All library statistics and CSV summaries use the same weight-derived curve.
 function brewStats(w) {
     const t = w.t || [], ws = w.w || [];
     if (!t.length) return null;
@@ -954,12 +1315,28 @@ function brewStats(w) {
     };
 }
 
+function renderPhasePills(phaseInfo) {
+    if (!phaseInfo?.phases?.length) return '';
+    const pills = phaseInfo.phases.map(p =>
+        `<span class="phase-pill ${p.kind === 'bloom' ? 'bloom' : ''}"><b>${esc(p.label)}</b>` +
+        `<span>${fmtDur(p.startS)} · +${p.gainG}g · ${p.avgFlow}g/s</span></span>`
+    ).join('');
+    const dd = phaseInfo.drawdownS
+        ? `<span class="phase-pill"><b>滴滤</b><span>${phaseInfo.drawdownS}s</span></span>` : '';
+    return pills + dd;
+}
+
 function mountBrewDetail(w) {
     const bd = document.querySelector(`.brew-detail[data-bd="${w.id}"]`);
     if (!bd || bd.dataset.mounted) return;
     bd.dataset.mounted = '1';
     const others = brewCache.filter(x => x.id !== w.id);
     const st = brewStats(w);
+    const phaseInfo = detectPourPhases(w);
+    const other = brewCache.find(x => x.id === cmpSel.get(w.id));
+    const cmpHtml = other
+        ? `<div class="cmp-delta">对比参考：时长 ${w.durationS >= other.durationS ? '+' : ''}${(w.durationS - other.durationS).toFixed(1)}s · 液重 ${w.liquid >= other.liquid ? '+' : ''}${(w.liquid - other.liquid).toFixed(1)}g</div>`
+        : '';
     bd.innerHTML = `
       <div class="bd-plot">
         <div class="bd-plot-head">
@@ -972,7 +1349,8 @@ function mountBrewDetail(w) {
           </label>
         </div>
         <div class="bd-curve" aria-label="冲煮重量与流速曲线"></div>
-        <p class="bd-caption">${rawFlowSel.has(w.id) ? '设备实时流速的原始记录。' : '流速由整段重量趋势拟合；中断与移杯处断开显示。'}</p>
+        <div class="phase-strip">${renderPhasePills(phaseInfo)}</div>
+        <p class="bd-caption">${rawFlowSel.has(w.id) ? '设备实时流速的原始记录。' : '流速由整段重量趋势拟合；背景色块为自动识别的注水阶段。'}</p>
       </div>
       <div class="bd-data">
         <div><span class="v">${w.date.slice(0, 16).replace('T', ' ')}</span></div>
@@ -980,8 +1358,12 @@ function mountBrewDetail(w) {
         `${w.dose ? ` <span class="v">1:${(w.liquid / w.dose).toFixed(1)}</span>` : ''}</div>
         <div>${fmtDur(w.durationS)} · ${w.t.length} 个点</div>
         ${st ? `<div>首滴 ${st.firstDrop ?? '–'} s</div>
-        <div class="bd-flow-stats"><span>均流 <b>${st.avg ?? '–'}</b></span><span>峰值 <b>${st.peak}</b></span><span>g/s</span></div>
-        <div class="bd-caption">按拟合曲线统计</div>` : ''}
+        <div class="bd-flow-stats"><span>均流 <b>${st.avg ?? '–'}</b></span><span>峰值 <b>${st.peak}</b></span><span>g/s</span></div>` : ''}
+        <div class="bd-params">
+          <label>水温°C<input type="number" min="50" max="100" data-bp="tempC" data-wid="${w.id}" value="${esc(w.tempC || '')}"></label>
+          <label>研磨度<input data-bp="grind" data-wid="${w.id}" value="${esc(w.grind || '')}"></label>
+          <label style="grid-column:1/-1">滤杯<input data-bp="brewer" data-wid="${w.id}" value="${esc(w.brewer || '')}"></label>
+        </div>
         <textarea class="note" rows="2" data-note="${w.id}"
                   placeholder="备注：风味、改进…">${esc(w.note || '')}</textarea>
         ${others.length ? `<select class="cmp" data-cmp="${w.id}">
@@ -990,36 +1372,39 @@ function mountBrewDetail(w) {
             esc(x.date.slice(5, 16).replace('T', ' '))} · ${
             esc(beanName(x.beanId))} · ${x.liquid} g</option>`).join('')}
         </select>` : ''}
+        <div class="cmp-slot">${cmpHtml}</div>
         <select class="cmp" data-assign="${w.id}">
           <option value="">未归档</option>
           ${beanCache.map(b => `<option value="${b.id}"${
             w.beanId === b.id ? ' selected' : ''}>${esc(b.name)}</option>`).join('')}
         </select>
-        <div class="row" style="margin-top:2px">
-          <button data-expbrew="${w.id}">导出</button>
-          <button class="danger-text" data-delbrew="${w.id}">删除</button>
+        <div class="row">
+          <button type="button" data-taste="${w.id}">品鉴</button>
+          <button type="button" data-card="${w.id}">分享卡片</button>
+        </div>
+        <div class="row">
+          <button type="button" data-expbrew="${w.id}">导出 JSON</button>
+          <button type="button" class="danger-text" data-delbrew="${w.id}">删除</button>
         </div>
       </div>`;
     const cmp = bd.querySelector('[data-cmp]');
     if (cmp) cmp.value = cmpSel.get(w.id) || '';
-    bd._u = plotBrew(bd, w);
+    bd._phases = phaseInfo.phases;
+    bd._u = plotBrew(bd, w, phaseInfo.phases);
 }
 
 function exportBrew(w) {
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(
-        new Blob([JSON.stringify(w)], { type: 'application/json' }));
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(w)], { type: 'application/json' }));
     a.download = `brew-${w.date.slice(0, 10)}-${beanName(w.beanId)}.json`;
     a.click();
     URL.revokeObjectURL(a.href);
 }
 
-// a tap pops the star/heart for a beat so the change registers visually
 function pop(el) {
     el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop');
 }
 
-// fold toggles stay in the DOM (no re-render) so the 0fr→1fr transition animates
 function toggleFold(card, open, set, id) {
     card.classList.toggle('open', open);
     open ? set.add(id) : set.delete(id);
@@ -1029,6 +1414,29 @@ function toggleFold(card, open, set, id) {
 }
 
 $('bean-accordion').addEventListener('click', async e => {
+    const useBean = e.target.closest('[data-usebean]');
+    if (useBean) {
+        const id = +useBean.dataset.usebean;
+        selectBean(id);
+        switchPage('weigh');
+        toast(`已切换豆子「${beanName(id)}」`);
+        return;
+    }
+    const taste = e.target.closest('[data-taste]');
+    if (taste) {
+        const w = brewCache.find(x => x.id === +taste.dataset.taste);
+        if (w) openTasting(w, false);
+        return;
+    }
+    const cardBtn = e.target.closest('[data-card]');
+    if (cardBtn) {
+        const w = brewCache.find(x => x.id === +cardBtn.dataset.card);
+        if (w) {
+            const b = beanCache.find(x => x.id === w.beanId);
+            await shareOrDownloadCard(w, b, detectPourPhases(w), brewStats(w), isDarkTheme(), toast);
+        }
+        return;
+    }
     const rate = e.target.closest('[data-rate]');
     if (rate) {
         const [id, n] = rate.dataset.rate.split(':').map(Number);
@@ -1048,7 +1456,7 @@ $('bean-accordion').addEventListener('click', async e => {
         fav.setAttribute('aria-pressed', String(w.fav));
         pop(fav); buzz(6);
         await DB.brews.update(w);
-        pickGhost();            // the ♥ brew becomes the ghost reference
+        pickGhost();
         return;
     }
     const exp = e.target.closest('[data-expbrew]');
@@ -1072,7 +1480,7 @@ $('bean-accordion').addEventListener('click', async e => {
     const delBean = e.target.closest('[data-delbean]');
     if (delBean) {
         const id = +delBean.dataset.delbean;
-        armConfirm(delBean, '确认删除？冲煮记录会移到未归档', async () => {
+        armConfirm(delBean, '确认删除？冲煮会移到未归档', async () => {
             const bean = beanCache.find(b => b.id === id);
             const hit = brewCache.filter(w => w.beanId === id);
             for (const w of hit) {
@@ -1116,17 +1524,13 @@ $('bean-accordion').addEventListener('click', async e => {
         toggleFold(card, !card.classList.contains('open'), openBeans, id);
         if (openBeans.has(id)) {
             for (const w of brewCache) {
-                if (w.beanId === id && openBrews.has(w.id)) mountBrewDetail(w);
+                if ((w.beanId ?? 0) === id && openBrews.has(w.id)) mountBrewDetail(w);
             }
         }
     }
 });
 
-// --- selection / reorder mode --------------------------------------------------
-// Long-press any bean/brew row → selection mode: circles appear, taps toggle,
-// the toolbar offers select-all / batch assign / batch delete. Long-pressing a
-// bean and keeping hold lets you drag it to a new position (order persists in
-// localStorage; the 未归档 group always stays last and can't be reordered).
+// --- selection / reorder mode -----------------------------------------------
 
 let editMode = false;
 const selBeans = new Set(), selBrews = new Set();
@@ -1139,7 +1543,7 @@ const beanAcc = $('bean-accordion');
 
 function toggleSel(head) {
     const isBrew = head.dataset.brewhead !== undefined;
-    if (!isBrew && head.dataset.beanhead === '0') return;  // 未归档 card isn't an item
+    if (!isBrew && head.dataset.beanhead === '0') return;
     const id = +(isBrew ? head.dataset.brewhead : head.dataset.beanhead);
     const set = isBrew ? selBrews : selBeans;
     set.has(id) ? set.delete(id) : set.add(id);
@@ -1167,17 +1571,15 @@ beanAcc.addEventListener('pointerdown', e => {
         lpTimer = 0;
         enterEdit();
         toggleSel(head);
-        suppressHeadClick = true;          // the click on release would re-toggle
+        suppressHeadClick = true;
         const id = head.dataset.beanhead;
-        // drag-reorder only exists in manual order — a sorted list isn't
-        // the user's to arrange
         if (id !== undefined && id !== '0' && beanSort === 'manual')
             dragBean = { id, armed: true };
     }, 450);
 });
 beanAcc.addEventListener('pointermove', e => {
     if (lpTimer && Math.hypot(e.clientX - lpPt.x, e.clientY - lpPt.y) > 10) {
-        clearTimeout(lpTimer); lpTimer = 0;                  // it's a scroll
+        clearTimeout(lpTimer); lpTimer = 0;
     }
     if (!dragBean) return;
     if (dragBean.armed) {
@@ -1256,7 +1658,6 @@ $('bar-move').onchange = async () => {
 };
 $('bar-done').onclick = () => { exitEdit(); paintBeans(); };
 
-// rows are divs with role=button — Enter/Space toggles like a real button
 $('bean-accordion').addEventListener('keydown', e => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const head = e.target.closest('[data-brewhead], [data-beanhead]');
@@ -1265,7 +1666,6 @@ $('bean-accordion').addEventListener('keydown', e => {
     head.click();
 });
 
-// bean meta fields + per-brew note — saved on blur/enter
 $('bean-accordion').addEventListener('change', async e => {
     const flow = e.target.closest('[data-flow]');
     if (flow) {
@@ -1273,10 +1673,10 @@ $('bean-accordion').addEventListener('change', async e => {
         if (flow.value === 'raw') rawFlowSel.add(id); else rawFlowSel.delete(id);
         const bd = flow.closest('.brew-detail'), w = brewCache.find(w => w.id === id);
         if (bd && w) {
-            bd._u?.destroy(); bd._u = plotBrew(bd, w);
+            bd._u?.destroy(); bd._u = plotBrew(bd, w, bd._phases);
             bd.querySelector('.bd-plot > .bd-caption').textContent = flow.value === 'raw'
                 ? '设备实时流速的原始记录。'
-                : '流速由整段重量趋势拟合；中断与移杯处断开显示。';
+                : '流速由整段重量趋势拟合；背景色块为自动识别的注水阶段。';
         }
         return;
     }
@@ -1295,17 +1695,41 @@ $('bean-accordion').addEventListener('change', async e => {
         if (cmp.value) cmpSel.set(wid, +cmp.value); else cmpSel.delete(wid);
         const bd = cmp.closest('.brew-detail');
         const w = brewCache.find(x => x.id === wid);
-        if (bd && w) { bd._u?.destroy(); bd._u = plotBrew(bd, w); }
+        if (bd && w) {
+            bd._u?.destroy();
+            bd._u = plotBrew(bd, w, bd._phases);
+            const other = brewCache.find(x => x.id === cmpSel.get(w.id));
+            bd.querySelector('.cmp-slot').innerHTML = other
+                ? `<div class="cmp-delta">对比参考：时长 ${w.durationS >= other.durationS ? '+' : ''}${(w.durationS - other.durationS).toFixed(1)}s · 液重 ${w.liquid >= other.liquid ? '+' : ''}${(w.liquid - other.liquid).toFixed(1)}g</div>`
+                : '';
+        }
         return;
     }
     const bf = e.target.closest('[data-bf]');
     if (bf) {
         const b = beanCache.find(b => b.id === +bf.dataset.bid);
-        b[bf.dataset.bf] = bf.dataset.bf === 'dose'
-            ? (parseFloat(bf.value) || 0) : bf.value;
+        const k = bf.dataset.bf;
+        if (['dose', 'bagWeight', 'remainingG', 'tempC'].includes(k)) {
+            b[k] = bf.value === '' ? '' : (parseFloat(bf.value) || 0);
+            if (k === 'bagWeight' && (b.remainingG === undefined || b.remainingG === '')) {
+                b.remainingG = b.bagWeight;
+            }
+        } else {
+            b[k] = bf.value;
+        }
         await DB.beans.update(b);
-        if (bf.dataset.bf === 'brand') rememberBrand(b.brand);
-        paintBeans();                        // name/brand may be in the header
+        if (k === 'brand') rememberBrand(b.brand);
+        paintBeans();
+        return;
+    }
+    const bp = e.target.closest('[data-bp]');
+    if (bp) {
+        const w = brewCache.find(x => x.id === +bp.dataset.wid);
+        if (w) {
+            w[bp.dataset.bp] = bp.value;
+            await DB.brews.update(w);
+            toast('参数已更新');
+        }
         return;
     }
     const nt = e.target.closest('[data-note]');
@@ -1317,10 +1741,7 @@ $('bean-accordion').addEventListener('change', async e => {
     }
 });
 
-// --- bean field suggestions --------------------------------------------------
-// One shared chip popover hangs under the focused input[data-sugg]. Values
-// come from the presets plus whatever the library already uses — the same
-// vocabulary the OCR matcher draws from.
+// --- bean field suggestions -------------------------------------------------
 
 const BRAND_KEY = 'bean-brands';
 const getBrands = () => {
@@ -1328,16 +1749,12 @@ const getBrands = () => {
     catch { return []; }
 };
 
-// deterministic hue per brand name — a stable "roaster color" for the
-// chips and the bean-head dot, no stored state needed
 function brandHue(n) {
     let h = 0;
     for (const c of String(n)) h = (h * 31 + c.codePointAt(0)) >>> 0;
     return h % 360;
 }
 
-// a brand that landed on a bean (typed or scanned) joins the preset list
-// so it autocompletes everywhere afterwards
 function rememberBrand(n) {
     n = String(n || '').trim();
     if (!n) return;
@@ -1352,7 +1769,7 @@ const VARIETY_PRESET = ['瑰夏', '铁皮卡', '波旁', '卡杜拉', '卡蒂姆
 const SUGG_PRESETS = { process: PROCESS_PRESET, variety: VARIETY_PRESET };
 
 const suggEl = $('sugg');
-let suggFor = null;                 // the input the popover belongs to
+let suggFor = null;
 
 function suggVals(key) {
     const used = f => [...new Set(beanCache.map(b => b[f]).filter(Boolean))];
@@ -1365,8 +1782,7 @@ function placeSugg() {
     const r = suggFor.getBoundingClientRect();
     suggEl.style.left = `${Math.max(8,
         Math.min(r.left, innerWidth - suggEl.offsetWidth - 8))}px`;
-    const vh = visualViewport ? visualViewport.offsetTop + visualViewport.height
-                              : innerHeight;
+    const vh = visualViewport ? visualViewport.offsetTop + visualViewport.height : innerHeight;
     let top = r.bottom + 6;
     if (top + suggEl.offsetHeight > vh - 8)
         top = Math.max(8, r.top - suggEl.offsetHeight - 6);
@@ -1376,8 +1792,6 @@ function showSugg() {
     if (!suggFor || !suggFor.isConnected) { hideSugg(); return; }
     const cur = suggFor.value.trim(), q = cur.toLowerCase();
     const all = suggVals(suggFor.dataset.sugg).filter(v => v !== cur);
-    // typed text filters; when it matches nothing (e.g. a complete value
-    // already filled) fall back to the full list so the chips still help
     let vals = q ? all.filter(v => v.toLowerCase().includes(q)) : all;
     if (!vals.length) vals = all;
     vals = vals.slice(0, 12);
@@ -1391,13 +1805,11 @@ function showSugg() {
 document.addEventListener('focusin', e => {
     const inp = e.target.closest?.('input[data-sugg]');
     if (inp) { suggFor = inp; showSugg(); return; }
-    if (suggFor && !(e.relatedTarget && suggEl.contains(e.relatedTarget)))
-        hideSugg();
+    if (suggFor && !(e.relatedTarget && suggEl.contains(e.relatedTarget))) hideSugg();
 });
 document.addEventListener('input', e => {
     if (e.target === suggFor) showSugg();
 });
-// pointerdown so the input keeps focus; preventDefault keeps the keyboard up
 suggEl.addEventListener('pointerdown', e => {
     const c = e.target.closest('.sg-chip');
     if (!c || !suggFor) return;
@@ -1407,8 +1819,7 @@ suggEl.addEventListener('pointerdown', e => {
     suggFor.focus();
     hideSugg();
 });
-addEventListener('scroll', () => { if (suggFor) placeSugg(); },
-               { capture: true, passive: true });
+addEventListener('scroll', () => { if (suggFor) placeSugg(); }, { capture: true, passive: true });
 visualViewport?.addEventListener('resize', () => { if (suggFor) placeSugg(); });
 
 function renderBrandChips() {
@@ -1426,12 +1837,10 @@ function renderBrandChips() {
           <button type="button" class="bx" data-branddel="${esc(n)}"
                   aria-label="删除品牌 ${esc(n)}" title="删除">×</button>
         </span>`).join('') || '<span class="dim">还没有</span>';
-    // keep the active chip in view — the rail scrolls horizontally
     box.querySelector('.bchip.on')
         ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
-// brand add: Enter or the appearing button; several at once split by 、,空格
 $('brand-form').addEventListener('submit', e => {
     e.preventDefault();
     const inp = $('brand-new');
@@ -1450,8 +1859,7 @@ $('brand-chips').addEventListener('click', e => {
     if (del) {
         const n = del.dataset.branddel;
         const prev = getBrands();
-        localStorage.setItem(BRAND_KEY,
-            JSON.stringify(prev.filter(x => x !== n)));
+        localStorage.setItem(BRAND_KEY, JSON.stringify(prev.filter(x => x !== n)));
         renderBrandChips();
         toast(`已删除品牌「${n}」`, { label: '撤销', fn: () => {
             localStorage.setItem(BRAND_KEY, JSON.stringify(prev));
@@ -1459,8 +1867,6 @@ $('brand-chips').addEventListener('click', e => {
         } });
         return;
     }
-    // tap a chip to filter the list to that brand; tap again to clear.
-    // The search box becomes visible so the active filter is clearable.
     const chip = e.target.closest('[data-brand]');
     if (!chip) return;
     const q = $('bean-q');
@@ -1469,7 +1875,6 @@ $('brand-chips').addEventListener('click', e => {
     paintBeans();
 });
 
-// add-bean form — submit on Enter or the button; disabled while empty
 const beanNameIn = $('bean-name');
 const addBeanBtn = $('btn-addbean');
 beanNameIn.addEventListener('input', () => {
@@ -1482,13 +1887,25 @@ $('bean-form').addEventListener('submit', async e => {
     beanNameIn.value = '';
     addBeanBtn.disabled = true;
     const id = await DB.beans.add({ name, dose: doseVal(), ratio: ratioVal() });
-    openBeans.add(id);                 // renders already-open in one pass
+    openBeans.add(id);
     await renderBeans();
     selectBean(id);
 });
 
-// bean-label scanner: camera + on-device OCR (scan.js), models lazy-load on
-// first open; nothing here touches the BLE link or the scale's MCU.
+function parseNoteMeta(note = '') {
+    const out = {};
+    const rd = note.match(/烘焙\s+(\d{4})[./年-](\d{1,2})[./月-](\d{1,2})/);
+    if (rd) {
+        out.roastDate = `${rd[1]}-${rd[2].padStart(2, '0')}-${rd[3].padStart(2, '0')}`;
+    }
+    const wt = note.match(/净含量\s+(\d+(?:\.\d+)?)\s*(kg|千克|g|克)/i);
+    if (wt) {
+        const v = parseFloat(wt[1]) * (/kg|千克/i.test(wt[2]) ? 1000 : 1);
+        if (v > 0) { out.bagWeight = v; out.remainingG = v; }
+    }
+    return out;
+}
+
 initScan({
     toast,
     getBrands,
@@ -1498,7 +1915,8 @@ initScan({
         toast(`已选择「${beanName(id)}」`);
     },
     addBean: async f => {
-        const id = await DB.beans.add({ ...f, dose: doseVal(), ratio: ratioVal() });
+        const extra = parseNoteMeta(f.note);
+        const id = await DB.beans.add({ ...f, ...extra, dose: doseVal(), ratio: ratioVal() });
         if (f.brand) rememberBrand(f.brand);
         openBeans.add(id);
         await renderBeans();
@@ -1506,17 +1924,18 @@ initScan({
     },
 });
 
-// --- bean picker sheet -------------------------------------------------------------
-// 称重页的豆子按钮打开这个底部面板：最近冲煮的排前面，可搜索，
-// 输入不存在的名字直接新建。
+// --- bean picker sheet ------------------------------------------------------
 
 const beanSheet = $('bean-sheet'), bsQ = $('bs-q'), bsList = $('bs-list');
+let bsKbIdx = -1;
 
 function renderBsList() {
+    bsKbIdx = -1;
     const q = bsQ.value.trim().toLowerCase();
+    const beanIds = new Set(beanCache.map(b => b.id));
     const brewN = new Map(), lastD = new Map(), rateSum = new Map(), rateN = new Map();
     for (const w of brewCache) {
-        if (w.beanId === null || !beanCache.some(b => b.id === w.beanId)) continue;
+        if (w.beanId === null || !beanIds.has(w.beanId)) continue;
         brewN.set(w.beanId, (brewN.get(w.beanId) || 0) + 1);
         if (w.rating) {
             rateSum.set(w.beanId, (rateSum.get(w.beanId) || 0) + w.rating);
@@ -1554,7 +1973,7 @@ function renderBsList() {
             ? `<button class="bs-row bs-new" data-new="1">＋ 新建「${esc(name)}」</button>`
             : '') +
         (!items.length && !name ? '<div class="empty">没有匹配的豆子</div>' : '');
-    bsList.scrollTop = 0;           // filtering/reopen shouldn't keep old scroll
+    bsList.scrollTop = 0;
 }
 
 $('bean-pick').onclick = () => {
@@ -1563,19 +1982,32 @@ $('bean-pick').onclick = () => {
     beanSheet.showModal();
 };
 $('bs-close').onclick = () => beanSheet.close();
+$('btn-bs-scan').onclick = () => {
+    beanSheet.close();
+    $('btn-scan').click();
+};
 bsQ.addEventListener('input', renderBsList);
-// Enter = pick the first match; only when nothing matches does it create
 bsQ.addEventListener('keydown', e => {
+    const rows = [...bsList.querySelectorAll('.bs-row')];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!rows.length) return;
+        bsKbIdx = e.key === 'ArrowDown'
+            ? (bsKbIdx + 1) % rows.length
+            : (bsKbIdx <= 0 ? rows.length - 1 : bsKbIdx - 1);
+        rows.forEach((r, i) => r.classList.toggle('kb-focus', i === bsKbIdx));
+        rows[bsKbIdx].scrollIntoView({ block: 'nearest' });
+        return;
+    }
     if (e.key !== 'Enter') return;
     e.preventDefault();
-    if (!bsQ.value.trim()) return;          // empty query — don't surprise-pick
+    if (bsKbIdx >= 0 && rows[bsKbIdx]) { rows[bsKbIdx].click(); return; }
+    if (!bsQ.value.trim()) return;
     const row = bsList.querySelector('.bs-row[data-id]:not([data-id=""])')
         || bsList.querySelector('.bs-new');
     row?.click();
 });
-beanSheet.addEventListener('click', e => {        // backdrop tap closes
-    if (e.target === beanSheet) beanSheet.close();
-});
+beanSheet.addEventListener('click', e => { if (e.target === beanSheet) beanSheet.close(); });
 bsList.addEventListener('click', async e => {
     const row = e.target.closest('.bs-row');
     if (!row) return;
@@ -1583,8 +2015,7 @@ bsList.addEventListener('click', async e => {
     if (row.dataset.new) {
         const name = bsQ.value.trim();
         if (!name) return;
-        const id = await DB.beans.add(
-            { name, dose: doseVal(), ratio: ratioVal() });
+        const id = await DB.beans.add({ name, dose: doseVal(), ratio: ratioVal() });
         openBeans.add(id);
         await renderBeans();
         selectBean(id);
@@ -1596,8 +2027,245 @@ bsList.addEventListener('click', async e => {
     buzz(8);
 });
 
-// bean search on the 豆子 page — debounced, paints from the cached
-// lists instead of re-reading IndexedDB on every keystroke
+// --- recipe picker & custom recipe builder ----------------------------------
+
+const recipeSheet = $('recipe-sheet');
+const rsEditor = $('rs-editor');
+const rsStagesBox = $('rs-stages-box');
+
+function renderRecipeList() {
+    const list = allRecipes(customRecipes);
+    const dose = doseVal(), tgt = targetG();
+    $('rs-list').innerHTML = list.map(r => {
+        const res = resolveStages(r, dose, tgt);
+        const isCustom = !BUILTIN_RECIPES_IDS.has(r.id);
+        const stagesHtml = res.stages.map(s =>
+            `<span>${esc(s.label)} ${fmtDur(s.startS)}${s.deltaG ? ` +${s.deltaG}g` : ''}</span>`
+        ).join('');
+        return `
+          <div class="rc-card ${curRecipeId === r.id ? 'sel' : ''}" data-rcid="${esc(r.id)}" role="button" tabindex="0">
+            <div class="rc-card-head">
+              <b>${esc(r.name)}</b>
+              <span class="spacer"></span>
+              <span class="rc-card-meta">${r.totalS ? `${fmtDur(r.totalS)} · 1:${r.defaultRatio}` : '无分段'}</span>
+              ${isCustom ? `<button type="button" class="textbtn danger-text" data-rcdel="${esc(r.id)}" style="min-height:24px;padding:0 6px">删</button>` : ''}
+            </div>
+            ${r.sub ? `<div class="rc-card-meta">${esc(r.sub)}</div>` : ''}
+            ${stagesHtml ? `<div class="rc-stages-mini">${stagesHtml}</div>` : ''}
+          </div>`;
+    }).join('');
+}
+const BUILTIN_RECIPES_IDS = new Set(['free', 'hoffmann-1cup', 'kasuya-46', 'single-pour', 'iced-pourover', 'espresso']);
+
+function addStageRow(label = '', atS = 0, pct = 25) {
+    const row = document.createElement('div');
+    row.className = 'rc-stage-row';
+    row.innerHTML = `
+      <input type="text" placeholder="阶段名" value="${esc(label)}" required>
+      <input type="number" min="0" step="5" placeholder="秒" value="${atS}" required>
+      <input type="number" min="1" max="100" step="1" placeholder="累计%" value="${pct}" required>
+      <button type="button" class="textbtn danger-text" aria-label="删段">✕</button>`;
+    row.querySelector('button').onclick = () => row.remove();
+    rsStagesBox.appendChild(row);
+}
+
+$('recipe-pick').onclick = () => {
+    rsEditor.hidden = true;
+    renderRecipeList();
+    recipeSheet.showModal();
+};
+$('rs-close').onclick = () => recipeSheet.close();
+recipeSheet.addEventListener('click', e => { if (e.target === recipeSheet) recipeSheet.close(); });
+
+$('rs-new-btn').onclick = () => {
+    rsEditor.hidden = !rsEditor.hidden;
+    if (!rsEditor.hidden && !rsStagesBox.childElementCount) {
+        addStageRow('闷蒸', 0, 20);
+        addStageRow('第 1 段', 40, 60);
+        addStageRow('末段注水', 85, 100);
+    }
+};
+$('rs-cancel-edit').onclick = () => { rsEditor.hidden = true; };
+$('rs-add-stage').onclick = () => {
+    const rows = [...rsStagesBox.querySelectorAll('.rc-stage-row')];
+    const last = rows.at(-1);
+    const lastS = last ? (+last.children[1].value || 0) + 35 : 0;
+    addStageRow(`第 ${rows.length + 1} 段`, lastS, 100);
+};
+rsEditor.addEventListener('submit', e => {
+    e.preventDefault();
+    const name = $('rs-name').value.trim();
+    if (!name) return;
+    const stages = [...rsStagesBox.querySelectorAll('.rc-stage-row')].map(r => ({
+        label: r.children[0].value.trim() || '注水',
+        atS: Math.max(0, +r.children[1].value || 0),
+        pct: Math.max(0.01, Math.min(1, (+r.children[2].value || 100) / 100)),
+        tip: '',
+    })).sort((a, b) => a.atS - b.atS);
+    const id = `custom-${Date.now()}`;
+    customRecipes.push({
+        id, name,
+        sub: `自定义 · ${stages.length} 段`,
+        defaultRatio: parseFloat($('rs-ratio').value) || 15,
+        icePct: 0,
+        totalS: parseInt($('rs-total').value, 10) || 150,
+        stages,
+    });
+    saveCustomRecipes(customRecipes);
+    curRecipeId = id;
+    localStorage.setItem('curRecipe', id);
+    rsEditor.reset();
+    rsStagesBox.innerHTML = '';
+    rsEditor.hidden = true;
+    renderRecipeList();
+    syncRecipeGuide();
+    toast(`已保存配方「${name}」`);
+});
+
+$('rs-list').addEventListener('click', e => {
+    const del = e.target.closest('[data-rcdel]');
+    if (del) {
+        e.stopPropagation();
+        const id = del.dataset.rcdel;
+        customRecipes = customRecipes.filter(r => r.id !== id);
+        saveCustomRecipes(customRecipes);
+        if (curRecipeId === id) {
+            curRecipeId = 'free';
+            localStorage.setItem('curRecipe', 'free');
+        }
+        renderRecipeList();
+        syncRecipeGuide();
+        toast('已删除自定义配方');
+        return;
+    }
+    const card = e.target.closest('[data-rcid]');
+    if (!card) return;
+    curRecipeId = card.dataset.rcid;
+    localStorage.setItem('curRecipe', curRecipeId);
+    const rec = activeRecipeObj();
+    if (rec.id !== 'free' && rec.defaultRatio) {
+        ratioIn.value = String(rec.defaultRatio);
+        ratioChanged();
+    } else {
+        syncRecipeGuide();
+    }
+    recipeSheet.close();
+    toast(`配方：${rec.name}`);
+});
+
+// --- post-brew instant tasting card -----------------------------------------
+
+const tastingSheet = $('tasting-sheet');
+let tastingCtx = null; // { brew, isPreview }
+
+function openTasting(brew, isPreview = false) {
+    tastingCtx = { brew, isPreview };
+    const b = beanCache.find(x => x.id === brew.beanId);
+    const phaseInfo = detectPourPhases(brew);
+
+    setTxt($('ts-title'), isPreview ? '模拟冲煮品鉴（预览）' : (b ? `${b.name} · 品鉴卡` : '冲煮品鉴卡'));
+    $('ts-summary').innerHTML = `
+      <div class="ts-tile"><span>粉量</span><b>${brew.dose || '–'} g</b></div>
+      <div class="ts-tile"><span>液重</span><b style="color:var(--amber)">${brew.liquid} g</b></div>
+      <div class="ts-tile"><span>粉水比</span><b>${brew.dose ? `1:${(brew.liquid / brew.dose).toFixed(1)}` : '–'}</b></div>
+      <div class="ts-tile"><span>总时长</span><b>${fmtDur(brew.durationS)}</b></div>`;
+    $('ts-phases').innerHTML = renderPhasePills(phaseInfo);
+    $('ts-stars').innerHTML = [1, 2, 3, 4, 5].map(i =>
+        `<span data-rate="ts:${i}" class="${i <= (brew.rating || 0) ? 'on' : ''}">★</span>`
+    ).join('');
+    $('ts-fav').classList.toggle('on', !!brew.fav);
+    $('ts-fav').setAttribute('aria-pressed', String(!!brew.fav));
+    $('ts-temp').value = brew.tempC || b?.tempC || '';
+    $('ts-grind').value = brew.grind || b?.grind || '';
+    $('ts-brewer').value = brew.brewer || b?.brewer || '';
+    $('ts-note').value = brew.note || '';
+
+    const noteStr = brew.note || '';
+    $('ts-tags').innerHTML = FLAVOR_PRESETS.map(tag =>
+        `<button type="button" class="ts-tag ${noteStr.includes(tag) ? 'on' : ''}" data-tag="${esc(tag)}">${esc(tag)}</button>`
+    ).join('');
+    $('ts-save').textContent = isPreview ? '存入豆库' : '保存';
+    tastingSheet.showModal();
+}
+
+function collectTastingEdits() {
+    if (!tastingCtx) return;
+    const w = tastingCtx.brew;
+    w.tempC = $('ts-temp').value.trim();
+    w.grind = $('ts-grind').value.trim();
+    w.brewer = $('ts-brewer').value.trim();
+    w.note = $('ts-note').value.trim();
+}
+
+$('ts-close').onclick = () => tastingSheet.close();
+tastingSheet.addEventListener('click', e => { if (e.target === tastingSheet) tastingSheet.close(); });
+
+$('ts-stars').addEventListener('click', e => {
+    const el = e.target.closest('[data-rate]');
+    if (!el || !tastingCtx) return;
+    const n = +el.dataset.rate.split(':')[1];
+    tastingCtx.brew.rating = tastingCtx.brew.rating === n ? 0 : n;
+    $('ts-stars').querySelectorAll('[data-rate]').forEach(s =>
+        s.classList.toggle('on', +s.dataset.rate.split(':')[1] <= tastingCtx.brew.rating));
+    pop(el); buzz(6);
+});
+$('ts-fav').onclick = () => {
+    if (!tastingCtx) return;
+    tastingCtx.brew.fav = !tastingCtx.brew.fav;
+    $('ts-fav').classList.toggle('on', tastingCtx.brew.fav);
+    $('ts-fav').setAttribute('aria-pressed', String(tastingCtx.brew.fav));
+    pop($('ts-fav')); buzz(6);
+};
+$('ts-tags').addEventListener('click', e => {
+    const btn = e.target.closest('[data-tag]');
+    if (!btn) return;
+    const tag = btn.dataset.tag;
+    const noteEl = $('ts-note');
+    const cur = noteEl.value.trim();
+    if (btn.classList.toggle('on')) {
+        noteEl.value = cur ? `${cur}、${tag}` : tag;
+    } else {
+        noteEl.value = cur.split(/[、,，\s]+/).filter(x => x && x !== tag).join('、');
+    }
+});
+$('ts-share').onclick = async () => {
+    if (!tastingCtx) return;
+    collectTastingEdits();
+    const w = tastingCtx.brew;
+    const b = beanCache.find(x => x.id === w.beanId);
+    await shareOrDownloadCard(w, b, detectPourPhases(w), brewStats(w), isDarkTheme(), toast);
+};
+$('ts-save').onclick = async () => {
+    if (!tastingCtx) return;
+    collectTastingEdits();
+    const w = tastingCtx.brew;
+    if (tastingCtx.isPreview) {
+        w.id = await DB.brews.add(w);
+        tastingCtx.isPreview = false;
+        toast('已将模拟冲煮存入豆库');
+    } else {
+        await DB.brews.update(w);
+        toast('品鉴记录已保存');
+    }
+    const b = beanCache.find(x => x.id === w.beanId);
+    if (b) {
+        let dirty = false;
+        if (w.tempC && b.tempC !== w.tempC) { b.tempC = w.tempC; dirty = true; }
+        if (w.grind && b.grind !== w.grind) { b.grind = w.grind; dirty = true; }
+        if (w.brewer && b.brewer !== w.brewer) { b.brewer = w.brewer; dirty = true; }
+        if (dirty) await DB.beans.update(b);
+    }
+    tastingSheet.close();
+    renderBeans();
+};
+
+$('sc-close').onclick = () => $('shortcuts-sheet').close();
+$('shortcuts-sheet').addEventListener('click', e => {
+    if (e.target === $('shortcuts-sheet')) $('shortcuts-sheet').close();
+});
+
+// --- search / sort / ghost / autotimer --------------------------------------
+
 let beanQT = 0;
 $('bean-q').addEventListener('input', () => {
     if (!beansLoaded) return;
@@ -1607,15 +2275,13 @@ $('bean-q').addEventListener('input', () => {
 
 const sortSel = $('bean-sort');
 sortSel.value = beanSort;
-beanSort = sortSel.value || 'manual';    // normalize a stale stored value
+beanSort = sortSel.value || 'manual';
 sortSel.onchange = () => {
     beanSort = sortSel.value;
     localStorage.setItem('beanSort', beanSort);
     paintBeans();
 };
 
-// ghost reference on the live chart: the selected bean's ♥ brew,
-// else its newest. Anchored to the brew timer, not wall time.
 function pickGhost() {
     const b = curBeanId();
     const list = b === null ? [] : brewCache.filter(w => w.beanId === b);
@@ -1624,17 +2290,19 @@ function pickGhost() {
     $('chip-ref').hidden = !ref;
 }
 
-// auto-timer toggle persists; default on — a pour without the timer
-// records nothing.
 const autoTimerEl = $('autotimer-toggle');
 autoTimerEl.checked = localStorage.getItem('auto-timer') !== '0';
 autoTimerEl.onchange = () =>
     localStorage.setItem('auto-timer', autoTimerEl.checked ? '1' : '0');
 
-// --- backup / clear ---------------------------------------------------------------
+// --- backup / cache / clear -------------------------------------------------
 
 $('btn-export').onclick = async () => {
-    const body = JSON.stringify(await DB.exportAll(), null, 1);
+    const payload = await DB.exportAll({
+        brands: getBrands(),
+        customRecipes,
+    });
+    const body = JSON.stringify(payload, null, 1);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([body], { type: 'application/json' }));
     a.download = `coffee-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -1643,19 +2311,24 @@ $('btn-export').onclick = async () => {
     toast('备份已导出');
 };
 
-// spreadsheet-friendly dump of every brew — ratings + derived stats included
 const csvEsc = v => {
     const s = String(v ?? '');
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 $('btn-brewcsv').onclick = () => {
+    if (!brewCache.length) {
+        toast('暂无冲煮记录可导出');
+        return;
+    }
     const rows = [[
         '日期', '豆子', '品牌', '粉量g', '液重g', '粉水比', '时长s',
-        '首滴s', '均流速g/s', '峰值流速g/s', '评分', '收藏', '备注',
+        '首滴s', '均流速g/s', '峰值流速g/s', '分段数',
+        '水温C', '研磨度', '滤杯', '配方', '评分', '收藏', '备注',
     ]];
     for (const w of brewCache) {
         const b = beanCache.find(x => x.id === w.beanId);
         const st = brewStats(w);
+        const ph = detectPourPhases(w);
         rows.push([
             w.date.slice(0, 16).replace('T', ' '),
             b?.name ?? '未归档', b?.brand ?? '',
@@ -1663,15 +2336,16 @@ $('btn-brewcsv').onclick = () => {
             w.dose ? (w.liquid / w.dose).toFixed(2) : '',
             w.durationS,
             st?.firstDrop ?? '', st?.avg ?? '', st?.peak ?? '',
+            ph.phases.length || '',
+            w.tempC || '', w.grind || '', w.brewer || '',
+            w.recipeId ? getRecipe(w.recipeId, customRecipes).name : '',
             w.rating || '', w.fav ? '♥' : '', w.note || '',
         ]);
     }
-    // leading BOM: Excel/Numbers sniff it as UTF-8 so CJK stays intact
     const csv = String.fromCharCode(0xFEFF)
         + rows.map(r => r.map(csvEsc).join(',')).join('\r\n');
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([csv],
-        { type: 'text/csv;charset=utf-8' }));
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     a.download = `brews-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
@@ -1685,6 +2359,20 @@ $('btn-import').onclick = () => {
         try {
             const data = JSON.parse(await inp.files[0].text());
             const n = await DB.importAll(data);
+            if (Array.isArray(data.brands) && data.brands.length) {
+                const merged = [...new Set([...getBrands(), ...data.brands])];
+                localStorage.setItem(BRAND_KEY, JSON.stringify(merged));
+            }
+            if (Array.isArray(data.customRecipes) && data.customRecipes.length) {
+                const seen = new Set(customRecipes.map(r => r.id));
+                for (const r of data.customRecipes) {
+                    if (r?.id && r?.name && !seen.has(r.id)) {
+                        customRecipes.push(r);
+                        seen.add(r.id);
+                    }
+                }
+                saveCustomRecipes(customRecipes);
+            }
             toast(`已导入 ${n.beans} 支豆子、${n.brews} 条记录`);
             renderBeans();
         } catch (e) {
@@ -1702,10 +2390,40 @@ $('btn-clearbrews').onclick = () => {
     });
 };
 
+async function refreshCacheStats() {
+    const el = $('cache-stats');
+    if (!('caches' in window)) { setTxt(el, '当前环境不支持离线缓存'); return; }
+    try {
+        const keys = await caches.keys();
+        const ocrKey = keys.find(k => k.startsWith('coffee-scale-ocr-'));
+        if (!ocrKey) {
+            setTxt(el, 'OCR 离线模型未下载（首次打开扫标签时自动缓存约 49 MB）');
+            return;
+        }
+        const cache = await caches.open(ocrKey);
+        const reqs = await cache.keys();
+        setTxt(el, `OCR 离线模型已缓存 ${reqs.length} 个文件（更新应用不会重复下载）`);
+    } catch {
+        setTxt(el, '无法读取离线缓存状态');
+    }
+}
+
+$('btn-clearocr').onclick = () => {
+    armConfirm($('btn-clearocr'), '确认清理 OCR 缓存？', async () => {
+        if (!('caches' in window)) return;
+        const keys = await caches.keys();
+        for (const k of keys) {
+            if (k.startsWith('coffee-scale-ocr-')) await caches.delete(k);
+        }
+        toast('OCR 缓存已清理');
+        refreshCacheStats();
+    });
+};
+
 renderBeans().catch(() => {});
 
-// curve on/off — hidden keeps collecting in the background, re-showing
-// flushes the whole backlog in one setData. Choice persists on the device.
+// --- chart visibility & resize ----------------------------------------------
+
 const chartPanel = document.querySelector('.chart-panel');
 const chartToggle = $('chart-toggle');
 {
@@ -1727,24 +2445,22 @@ new ResizeObserver(() => {
         chart.resize(el.clientWidth, el.clientHeight);
 }).observe($('chart'));
 
-// theme change — rebuild the uPlot instances with the new palette.
-// A manual override (数据页) pins the palette, so OS flips are ignored then.
+// --- theme control ----------------------------------------------------------
+
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (document.documentElement.dataset.theme) return;
     chart.retheme();
     paintBeans();
 });
 
-// '' = follow the OS; the early inline script applies the saved value
-// before first paint, this only needs to reflect it in the pickers
-const themeSel = $('theme-sel'), themeBtn = $('btn-theme');
+const themeSel = $('theme-sel'), themeBtn = $('btn-theme'), segTheme = $('seg-theme');
 const THEME_LABEL = { '': '跟随系统', light: '浅色', dark: '深色' };
+const THEME_IDX = { '': 0, light: 1, dark: 2 };
 
 function applyTheme(v) {
     if (v) document.documentElement.dataset.theme = v;
     else delete document.documentElement.dataset.theme;
     localStorage.setItem('theme', v);
-    // the theme-color metas are media-keyed — force the matching one
     $('tc-l').media = v === 'dark' ? 'not all'
         : v === 'light' ? 'all' : '(prefers-color-scheme: light)';
     $('tc-d').media = v === 'dark' ? 'all'
@@ -1752,26 +2468,41 @@ function applyTheme(v) {
     themeSel.value = v;
     themeBtn.dataset.mode = v || 'auto';
     themeBtn.setAttribute('aria-label', `主题：${THEME_LABEL[v]}`);
+    segTheme.dataset.active = String(THEME_IDX[v] ?? 0);
+    segTheme.querySelectorAll('button').forEach(b =>
+        b.setAttribute('aria-checked', String(b.dataset.themeV === v)));
     chart.retheme();
     paintBeans();
 }
 {
     const t = localStorage.getItem('theme');
-    themeSel.value = t === 'light' || t === 'dark' ? t : '';
-    themeBtn.dataset.mode = themeSel.value || 'auto';
-    themeBtn.setAttribute('aria-label', `主题：${THEME_LABEL[themeSel.value]}`);
+    const v = (t === 'light' || t === 'dark') ? t : '';
+    themeSel.value = v;
+    themeBtn.dataset.mode = v || 'auto';
+    themeBtn.setAttribute('aria-label', `主题：${THEME_LABEL[v]}`);
+    segTheme.dataset.active = String(THEME_IDX[v]);
+    segTheme.querySelectorAll('button').forEach(b =>
+        b.setAttribute('aria-checked', String(b.dataset.themeV === v)));
 }
 themeSel.onchange = () => applyTheme(themeSel.value);
-// header button cycles 自动 → 浅色 → 深色; the select stays in sync
+segTheme.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    applyTheme(b.dataset.themeV);
+});
 themeBtn.onclick = () => {
     const seq = ['', 'light', 'dark'];
     applyTheme(seq[(seq.indexOf(localStorage.getItem('theme') || '') + 1) % 3]);
 };
 
-// --- main loop -----------------------------------------------------------------
+// --- main loop (gated when hidden / off-page / idle) ------------------------
 
 function frame() {
-    if (Screen.pump()) blit();
+    if (!document.hidden && curPage === 'weigh' &&
+        !document.body.classList.contains('focus') &&
+        (live || performance.now() < screenDirtyUntil)) {
+        if (Screen.pump()) blit();
+    }
     requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

@@ -3,1131 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="description" content="通过 Web 蓝牙连接 ESP32-S3 咖啡秤：屏幕镜像、实时注水曲线、配方引导、标签 OCR 识别与冲煮记录库">
 <meta name="theme-color" id="tc-l" media="(prefers-color-scheme: light)" content="#DADDD8">
 <meta name="theme-color" id="tc-d" media="(prefers-color-scheme: dark)" content="#1E2123">
 <link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%2316181A'/><circle cx='32' cy='32' r='20' fill='none' stroke='%23E8A33D' stroke-width='4.5'/><circle cx='32' cy='32' r='6' fill='%23E8A33D'/></svg>">
 <link rel="apple-touch-icon" href="./icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="coffee scale">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>coffee scale</title>
-<!-- saved theme override must land before first paint or the page flashes -->
+<!-- saved theme override + critical background before first paint -->
+<style>:root{--plate:#DADDD8;--ink:#1F2326}@media(prefers-color-scheme:dark){:root:not([data-theme]){--plate:#1E2123;--ink:#E6E8E4}}:root[data-theme="dark"]{--plate:#1E2123;--ink:#E6E8E4}body{margin:0;background:var(--plate);color:var(--ink)}</style>
 <script>try{const t=localStorage.getItem('theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;document.getElementById(t==='dark'?'tc-d':'tc-l').media='all';document.getElementById(t==='dark'?'tc-l':'tc-d').media='not all';}}catch{}</script>
 <link rel="stylesheet" href="./vendor/uPlot.min.css">
-<style>
-  :root {
-    color-scheme: light dark;
-    --plate: #DADDD8; --well: #CDD1CB; --key: #E8EAE6;
-    --ink: #1F2326; --dim: #5E6660; --rule: #B7BCB5;
-    --amber: #B8741A; --amber-fill: #E8A33D;
-    --green: #1F8A52; --red: #B8382F; --ref: #4E86B8;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme]) {
-      --plate: #1E2123; --well: #16181A; --key: #2A2E31;
-      --ink: #E6E8E4; --dim: #8E958F; --rule: #353A3D;
-      --amber: #E8A33D; --amber-fill: #E8A33D;
-      --green: #3DD68C; --red: #E5534B; --ref: #8FBDE0;
-    }
-  }
-  /* manual theme (数据页 → localStorage 'theme') beats the OS media query;
-     keep this block in sync with the dark vars above */
-  :root[data-theme="dark"] {
-    color-scheme: dark;
-    --plate: #1E2123; --well: #16181A; --key: #2A2E31;
-    --ink: #E6E8E4; --dim: #8E958F; --rule: #353A3D;
-    --amber: #E8A33D; --amber-fill: #E8A33D;
-    --green: #3DD68C; --red: #E5534B; --ref: #8FBDE0;
-  }
-  :root[data-theme="light"] { color-scheme: light; }
-  :root[data-theme="dark"] header .logo { color: var(--amber); }
-  :root {
-    --key-edge: color-mix(in srgb, var(--ink) 25%, var(--key));
-    --sans: 'Barlow Semi Condensed', 'PingFang SC', 'Noto Sans CJK SC',
-            'Microsoft YaHei', system-ui, sans-serif;
-  }
-  @font-face {
-    font-family: 'Barlow Semi Condensed'; font-weight: 400; font-style: normal;
-    src: url('./vendor/barlow-semi-condensed-latin-400-normal.woff2') format('woff2');
-    font-display: swap; size-adjust: 108%;
-  }
-  @font-face {
-    font-family: 'Barlow Semi Condensed'; font-weight: 500; font-style: normal;
-    src: url('./vendor/barlow-semi-condensed-latin-500-normal.woff2') format('woff2');
-    font-display: swap; size-adjust: 108%;
-  }
-  @font-face {
-    font-family: 'Barlow Semi Condensed'; font-weight: 600; font-style: normal;
-    src: url('./vendor/barlow-semi-condensed-latin-600-normal.woff2') format('woff2');
-    font-display: swap; size-adjust: 108%;
-  }
-  /* wordmark: Ms Madi subset — only the glyphs in "coffee scale" */
-  @font-face {
-    font-family: 'Ms Madi';
-    src: url('./vendor/logo.woff2') format('woff2');
-    font-display: swap;
-  }
-  * { box-sizing: border-box; }
-  html { height: 100%; }
-  body {
-    margin: 0; min-height: 100vh;
-    background: var(--plate); color: var(--ink);
-    font: 15px/1.55 var(--sans);
-    font-variant-numeric: tabular-nums;
-    -webkit-tap-highlight-color: transparent;
-  }
-  h1 { font-size: 24px; font-weight: 600; margin: 0 0 14px; }
-  .spacer { flex: 1; min-width: 4px; }
-  .dim { color: var(--dim); }
-  .sr {
-    position: absolute; width: 1px; height: 1px; overflow: hidden;
-    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
-  }
-
-  /* --- header ------------------------------------------------------------- */
-  /* not sticky — on phones it followed the scroll and covered content */
-  header {
-    display: flex; gap: 10px; align-items: center;
-    padding: 10px calc(16px + env(safe-area-inset-right))
-             10px calc(16px + env(safe-area-inset-left));
-    background: var(--plate);
-    border-bottom: 1px solid var(--rule);
-  }
-  header .logo {
-    font-family: 'Ms Madi', 'Snell Roundhand', 'Segoe Script', cursive;
-    font-size: 30px; line-height: 1.1; color: var(--ink);
-    white-space: nowrap; padding-right: 4px;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme]) header .logo { color: var(--amber); }
-  }
-
-  /* connection pill */
-  #btn-ble { min-width: 96px; font-weight: 500; }
-  #btn-ble.st-idle { background: var(--ink); color: var(--plate);
-                     border-color: var(--ink);
-                     border-bottom-color: var(--ink); }
-  #btn-ble.st-live {
-    background: transparent; color: var(--ink);
-    display: inline-flex; align-items: center; gap: 7px;
-  }
-  #btn-ble.st-live::before {
-    content: ''; width: 8px; height: 8px; border-radius: 50%;
-    background: var(--green); box-shadow: 0 0 6px var(--green); flex: none;
-  }
-  #btn-ble.st-reconnecting {
-    background: transparent; color: var(--ink);
-    display: inline-flex; align-items: center; gap: 7px;
-  }
-  #btn-ble.st-reconnecting::before {
-    content: ''; width: 8px; height: 8px; border-radius: 50%;
-    background: var(--amber); flex: none;
-  }
-  #btn-ble.st-connecting { opacity: .6; }
-  #btn-ble.arming { background: var(--red); border-color: var(--red);
-                    color: #fff; }
-
-  /* header theme cycler — auto/light/dark, mirrored by 数据页 的 select */
-  #btn-theme {
-    width: 40px; min-width: 40px; padding: 0;
-    display: grid; place-items: center;
-  }
-  #btn-theme svg {
-    width: 17px; height: 17px; fill: none; stroke: currentColor;
-    stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
-  }
-  #btn-theme .ti-light, #btn-theme .ti-dark, #btn-theme .ti-auto { display: none; }
-  #btn-theme[data-mode="auto"] .ti-auto,
-  #btn-theme[data-mode="light"] .ti-light,
-  #btn-theme[data-mode="dark"] .ti-dark { display: block; }
-  #btn-theme .ti-auto path:last-child { fill: currentColor; stroke: none; }
-
-  /* --- tab bar / left rail ------------------------------------------------- */
-  #tabbar {
-    position: fixed; left: 0; right: 0; bottom: 0; z-index: 25;
-    display: flex;
-    background: var(--plate); border-top: 1px solid var(--rule);
-    padding-bottom: env(safe-area-inset-bottom);
-    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
-    transition: transform .2s ease;
-  }
-  #tabbar a {
-    flex: 1; position: relative; text-align: center;
-    padding: 7px 4px 6px; min-height: 56px;
-    color: var(--dim); text-decoration: none; font-size: 12px; line-height: 1.2;
-    display: flex; flex-direction: column; gap: 3px;
-    align-items: center; justify-content: center;
-  }
-  #tabbar svg {
-    width: 23px; height: 23px; flex: none;
-    fill: none; stroke: currentColor; stroke-width: 1.5;
-    stroke-linecap: round; stroke-linejoin: round;
-  }
-  #tabbar a.active { color: var(--ink); font-weight: 500; }
-  #tabbar a.active svg { stroke-width: 1.9; color: var(--amber); }
-  #tabbar a.active::before {
-    content: ''; position: absolute; top: 0; left: 30%; right: 30%;
-    height: 2px; background: var(--amber-fill); border-radius: 0 0 2px 2px;
-  }
-  #tabbar .logo { display: none; }
-  /* soft keyboard up — the fixed bar would ride on top of it and cover the
-     field being edited (mobile only; desktop rail stays) */
-  @media (max-width: 959px) {
-    body:has(:is(input:not([type=checkbox]), textarea):focus) #tabbar {
-      transform: translateY(110%);
-    }
-  }
-
-  /* --- pages / layout ------------------------------------------------------ */
-  .page { display: none; }
-  .page.active { display: block; }
-  main {
-    padding: 16px;
-    padding-left: calc(16px + env(safe-area-inset-left));
-    padding-right: calc(16px + env(safe-area-inset-right));
-    padding-bottom: calc(80px + env(safe-area-inset-bottom));
-    max-width: 1200px; margin: 0 auto;
-  }
-  #page-weigh.active {
-    display: grid; grid-template-columns: 1fr;
-    gap: 16px; align-items: start;
-  }
-  .narrow { max-width: 560px; }
-  .wide { max-width: 720px; }
-
-  /* --- material: raised keys / recessed wells ------------------------------- */
-  button, select, input[type=text], input[type=number], input[type=search],
-  input:not([type]), textarea {
-    background: var(--key); color: var(--ink);
-    border: 1px solid var(--rule); border-bottom: 3px solid var(--key-edge);
-    border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer;
-    min-height: 40px;
-    transition: background .15s, border-color .15s, color .15s,
-                transform .06s ease, opacity .15s;
-  }
-  input[type=text], input[type=number], input[type=search], input:not([type]), textarea {
-    cursor: text; background: var(--well);
-    border-bottom-width: 1px;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-  }
-  textarea { resize: vertical; line-height: 1.45; }
-  button:active:not(:disabled) {
-    transform: translateY(2px); border-bottom-width: 1px;
-  }
-  button:disabled { opacity: .4; cursor: default; }
-  button.small { min-height: 34px; padding: 4px 12px; font-size: 14px; border-bottom-width: 2px; }
-  /* native picker, drawn chevron — appearance:none drops the platform arrow */
-  select {
-    appearance: none; text-align: left;
-    padding-right: 32px;
-    background-image:
-      linear-gradient(45deg, transparent 50%, var(--dim) 50%),
-      linear-gradient(135deg, var(--dim) 50%, transparent 50%);
-    background-position: right 17px center, right 12px center;
-    background-size: 5px 5px; background-repeat: no-repeat;
-  }
-  input[type=search] { appearance: none; cursor: text; }
-  input[type=number] { -moz-appearance: textfield; }
-  input[type=number]::-webkit-inner-spin-button,
-  input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-  button.textbtn {
-    background: none; border: none; border-bottom-width: 0;
-    min-height: 32px; padding: 4px 8px; color: var(--dim);
-  }
-  button.textbtn:active:not(:disabled) { transform: none; }
-  button.danger-text { color: var(--red); }
-  button.arming {
-    background: var(--red) !important; border-color: var(--red) !important;
-    color: #fff !important;
-  }
-
-  .well {
-    background: var(--well); border-radius: 8px;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-    padding: 10px 12px;
-  }
-
-  /* --- screen mirror --------------------------------------------------------- */
-  .bezel {
-    position: relative;
-    background: #000; border-radius: 16px; padding: 10px;
-    box-shadow: inset 0 0 0 1px rgb(255 255 255 / .06);
-  }
-  /* phones: cap the mirror near its 320px native width so the screen,
-     controls and chart can share one viewport */
-  @media (max-width: 959px) {
-    .bezel { max-width: 340px; margin-inline: auto; }
-  }
-  #screen {
-    width: 100%; aspect-ratio: 320 / 172; display: block;
-    image-rendering: pixelated; border-radius: 6px;
-  }
-  .screen-off {
-    position: absolute; inset: 10px; border-radius: 6px;
-    display: flex; flex-direction: column; gap: 12px;
-    align-items: center; justify-content: center;
-    background: rgb(0 0 0 / .72); color: #b8bcb8; font-size: 15px;
-    text-align: center; padding: 12px;
-  }
-  .screen-off .screen-off-msg { max-width: 34ch; }
-  #btn-off-connect { min-width: 110px; background: var(--ink); color: var(--plate);
-                     border-color: var(--ink); }
-  .bezel.live .screen-off { display: none; }
-  .bezel:not(.live) #screen { opacity: .12; filter: blur(2px); }
-
-  /* --- instrument strip -------------------------------------------------------- */
-  .strip {
-    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-    margin-top: 10px; padding: 7px 12px; font-size: 13px;
-    background: var(--well); border-radius: 8px;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-    color: var(--dim);
-  }
-  .ins { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-  #stable-dot {
-    width: 9px; height: 9px; border-radius: 50%;
-    background: var(--rule); flex: none;
-    transition: background .3s, box-shadow .3s;
-  }
-  #stable-dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
-  .batt-body {
-    position: relative; width: 20px; height: 11px; flex: none;
-    border: 1px solid var(--dim); border-radius: 3px;
-  }
-  .batt-body::after {
-    content: ''; position: absolute; top: 2px; right: -4px;
-    width: 2px; height: 4px; background: var(--dim); border-radius: 0 1px 1px 0;
-  }
-  #batt-fill {
-    position: absolute; left: 1px; top: 1px; bottom: 1px;
-    width: 0%; border-radius: 1px; background: var(--green);
-    transition: width .4s ease, background .4s;
-  }
-  .bubble {
-    position: relative; width: 20px; height: 20px; flex: none;
-    border: 1px solid var(--dim); border-radius: 50%; opacity: .75;
-  }
-  #bubble-dot {
-    position: absolute; left: 50%; top: 50%;
-    width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%;
-    background: var(--dim);
-    transition: transform .2s ease, background .3s;
-  }
-  #cal-state.warn { color: var(--amber); }
-  #btn-sleep { margin-left: auto; }
-
-  /* --- keys -------------------------------------------------------------------- */
-  .keys {
-    display: grid; grid-template-columns: 2fr 1.5fr 1fr;
-    gap: 8px; margin-top: 10px;
-  }
-  .keys .key {
-    height: 56px; border-radius: 12px; font-size: 15px; font-weight: 500;
-  }
-  /* offline: taps fall through to the container, which explains why */
-  .keys button:disabled, .seg button:disabled { pointer-events: none; }
-  .nudge { animation: nudge .45s ease; }
-  @keyframes nudge {
-    20% { transform: translateX(-5px); } 40% { transform: translateX(5px); }
-    60% { transform: translateX(-3px); } 80% { transform: translateX(2px); }
-  }
-
-  /* --- segmented controls ------------------------------------------------------ */
-  .segrow {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-    margin-top: 12px;
-  }
-  .seg-label { color: var(--dim); font-size: 13px; }
-  .seg {
-    position: relative; display: inline-flex;
-    background: var(--well); border-radius: 10px; padding: 3px;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-  }
-  .seg .thumb {
-    position: absolute; top: 3px; bottom: 3px; left: 3px;
-    width: calc(50% - 3px); border-radius: 7px;
-    background: var(--key); border: 1px solid var(--rule);
-    opacity: 0; transform: translateX(0);
-    transition: transform .22s cubic-bezier(.2,.7,.3,1), opacity .2s;
-    pointer-events: none;
-  }
-  .seg[data-active] .thumb { opacity: 1; }
-  .seg[data-active="1"] .thumb { transform: translateX(100%); }
-  .seg button {
-    position: relative; z-index: 1;
-    background: none; border: none; border-bottom-width: 0;
-    min-height: 34px; min-width: 64px; padding: 4px 14px;
-    color: var(--dim); font-size: 14px;
-    border-radius: 7px;
-  }
-  .seg button:active:not(:disabled) { transform: none; }
-  .seg button[aria-checked="true"] { color: var(--ink); font-weight: 500; }
-
-  /* --- brew setup ---------------------------------------------------------------- */
-  .setup {
-    display: flex; flex-direction: column; gap: 10px;
-    margin-top: 12px;
-  }
-  .setup-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .fld-label { color: var(--dim); font-size: 13px; min-width: 2.2em; }
-  #v-target { color: var(--ink); font-weight: 500; }
-  .ratio { margin-left: auto; white-space: nowrap; }
-  #v-ratio { font-size: 22px; font-weight: 500;
-             font-variant-numeric: tabular-nums; }
-
-  /* picker button — opens the bean sheet; chevron says "there's a list" */
-  .picker {
-    display: flex; flex-direction: column; align-items: flex-start;
-    width: 100%; text-align: left; line-height: 1.25;
-    padding: 7px 36px 7px 12px; min-height: 48px; justify-content: center;
-    background-image:
-      linear-gradient(45deg, transparent 50%, var(--dim) 50%),
-      linear-gradient(135deg, var(--dim) 50%, transparent 50%);
-    background-position: right 19px center, right 14px center;
-    background-size: 5px 5px; background-repeat: no-repeat;
-  }
-  .pk-name { font-size: 16px; font-weight: 500; }
-  .pk-sub { font-size: 12px; color: var(--dim); }
-  .pk-sub:empty { display: none; }
-  .picker.empty .pk-name { color: var(--dim); font-weight: 400; }
-
-  /* − value + : big thumb targets around a compact number */
-  .stepper {
-    display: inline-flex; align-items: stretch;
-    background: var(--well); border-radius: 10px;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-  }
-  .stepper button {
-    min-width: 40px; min-height: 40px; padding: 0;
-    background: none; border: none; border-bottom-width: 0; border-radius: 10px;
-    font-size: 20px; line-height: 1; color: var(--dim);
-    touch-action: manipulation; user-select: none;
-  }
-  .stepper button:active:not(:disabled) {
-    transform: none; background: color-mix(in srgb, var(--ink) 10%, transparent);
-    color: var(--ink);
-  }
-  .stepper input {
-    width: 4.2em; min-height: 40px; padding: 0 2px; text-align: center;
-    background: none; border: none; box-shadow: none;
-    font-size: 17px; font-weight: 500;
-  }
-
-  /* --- chart panel ----------------------------------------------------------------- */
-  .panel-head {
-    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-    padding-bottom: 8px;
-  }
-  .panel-title { font-size: 15px; font-weight: 500; }
-  .legend { display: contents; }
-  @media (max-width: 600px) {
-    /* legend chips drop to a second line; rec + switch stay on row 1 */
-    .legend {
-      order: 5; flex-basis: 100%;
-      display: flex; gap: 12px; padding-left: 2px;
-    }
-  }
-  .chip { display: inline-flex; align-items: center; gap: 6px;
-          color: var(--dim); font-size: 12px; white-space: nowrap; }
-  .chip[hidden] { display: none; }
-  .chip-line { width: 14px; height: 0; border-top: 2px solid; flex: none; }
-  .chip-line.ink { border-color: var(--ink); }
-  .chip-line.amber { border-color: var(--amber); border-top-width: 3px; }
-  .chip-line.ref { border-top-style: dashed; border-color: var(--ref); }
-  .autotimer {
-    display: inline-flex; align-items: center; gap: 5px;
-    color: var(--dim); font-size: 13px; white-space: nowrap;
-    cursor: pointer; user-select: none;
-  }
-  .autotimer input { accent-color: var(--amber-fill); min-height: 0; margin: 0; }
-  #rec-status:not(.on):not(.paused) { display: none; }
-  #rec-status {
-    display: inline-flex; align-items: center; gap: 6px;
-    color: var(--dim); font-size: 13px; white-space: nowrap;
-    min-width: 0; max-width: 16em; overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .rec-dot {
-    width: 9px; height: 9px; border-radius: 50%; flex: none;
-    border: 1.5px solid var(--red); display: none;
-  }
-  #rec-status.on .rec-dot {
-    display: block; background: var(--red);
-    animation: recpulse 1.2s ease-in-out infinite;
-  }
-  #rec-status.paused .rec-dot { display: block; }
-  #rec-status.on, #rec-status.paused { color: var(--red); }
-  @keyframes recpulse {
-    0%, 100% { box-shadow: 0 0 0 0 rgb(229 83 75 / .4); }
-    50%      { box-shadow: 0 0 0 5px rgb(229 83 75 / 0); }
-  }
-
-  .switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: none; }
-  .switch input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
-  .switch .knob {
-    position: absolute; inset: 0; border-radius: 999px;
-    background: var(--plate); border: 1px solid var(--rule);
-    transition: background .25s, border-color .25s;
-  }
-  .switch .knob::after {
-    content: ''; position: absolute; top: 2px; left: 2px;
-    width: 16px; height: 16px; border-radius: 50%;
-    background: var(--dim);
-    transition: transform .25s cubic-bezier(.2,.7,.3,1.3), background .25s;
-  }
-  .switch input:checked + .knob { background: var(--well); border-color: var(--green); }
-  .switch input:checked + .knob::after { transform: translateX(18px); background: var(--green); }
-
-  .chart-wrap {
-    display: grid; grid-template-rows: 1fr; position: relative;
-    transition: grid-template-rows .35s cubic-bezier(.2,.7,.3,1);
-  }
-  .chart-wrap > #chart {
-    min-height: 0; overflow: hidden;
-    height: clamp(200px, 38vh, 380px);
-    transition: opacity .25s;
-  }
-  #chart-empty {
-    position: absolute; inset: 0; z-index: 2;
-    display: flex; align-items: center; justify-content: center;
-    color: var(--dim); font-size: 13px; pointer-events: none;
-  }
-  #chart-empty[hidden] { display: none; }
-  .chart-panel.off .chart-wrap { grid-template-rows: 0fr; }
-  .chart-panel.off #chart { opacity: 0; height: 0; }
-  .panel-foot {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-    padding-top: 8px;
-  }
-  #rec-info { color: var(--dim); font-size: 13px; }
-  #rec-info:empty { display: none; }
-  .panel-foot button { min-height: 32px; padding: 4px 10px; font-size: 13px; }
-
-  /* --- beans ------------------------------------------------------------------------ */
-  #bean-form { display: flex; gap: 8px; margin-bottom: 12px; }
-  #bean-form input { flex: 1; min-width: 0; }
-  .bean-list { padding: 0; }
-  .bean + .bean { border-top: 1px solid var(--rule); }
-  .bean:first-child { border-top: none; }
-  .bean-head {
-    display: flex; align-items: center; gap: 10px;
-    padding: 12px 14px; cursor: pointer; user-select: none;
-    border-radius: 8px;
-  }
-  .bh-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-  .bean-head .bname {
-    font-size: 18px; font-weight: 500; line-height: 1.3;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .bsub { display: flex; flex-wrap: wrap; gap: 0 10px; }
-  .bsub .meta { color: var(--dim); font-size: 12px; white-space: nowrap; }
-  .bsub:empty { display: none; }
-  .bean-head .meta { color: var(--dim); font-size: 13px; white-space: nowrap; }
-  .bh-stat {
-    flex: none; display: flex; flex-direction: column; align-items: flex-end;
-    color: var(--dim); font-size: 12px; line-height: 1.35;
-  }
-  .bh-stat b { color: var(--ink); font-weight: 500; font-size: 15px; }
-  .bh-avg { color: var(--amber-fill); }
-  /* brew-row sparkline — the pour curve's silhouette */
-  .spark {
-    width: 46px; height: 22px; flex: none; align-self: center;
-    stroke: var(--dim); fill: none; stroke-width: 1.3; opacity: .6;
-  }
-  .tw { color: var(--dim); transition: transform .2s; flex: none; font-size: 12px; }
-  .bean.open > .bean-head .tw,
-  .brew.open > .brew-head .tw { transform: rotate(90deg); }
-  /* collapsible body: 0fr ↔ 1fr animates to the content's own height */
-  .fold {
-    display: grid; grid-template-rows: 0fr;
-    transition: grid-template-rows .26s cubic-bezier(.2,.7,.3,1);
-  }
-  .fold > div { min-height: 0; overflow: hidden; }
-  .open > .fold { grid-template-rows: 1fr; }
-  .bean-body { padding: 0 14px 14px; }
-  .bean-tools { display: flex; gap: 8px; margin-bottom: 10px; }
-  .bean-tools[hidden] { display: none; }
-  .bean-tools #bean-q { flex: 1; min-width: 0; }
-  .bean-tools #bean-sort { flex: none; }
-  #bean-q[hidden], #bean-sort[hidden] { display: none; }
-  .bean-meta {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-    gap: 8px 10px; margin-bottom: 12px;
-  }
-  .bean-meta label { color: var(--dim); font-size: 12px; display: block; }
-  .bean-meta input, .bean-meta textarea {
-    width: 100%; margin-top: 3px; min-height: 34px; padding: 5px 9px;
-  }
-  .bean-meta textarea { font-size: 14px; min-height: 56px; }
-  .bean-meta .wide { grid-column: 1 / -1; }
-  .bean-meta .danger-text { align-self: end; justify-self: start; }
-
-  /* brand chips — each brand's name hashes to a stable hue (--bh) so it
-     keeps a consistent "roaster tint"; color-mix keeps it theme-adaptive.
-     Tap the name to filter the list, × removes the preset. The rail
-     scrolls sideways instead of wrapping into a ragged stack. */
-  .brand-mgr {
-    display: flex; align-items: center; gap: 6px;
-    flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
-    font-size: 13px; color: var(--dim); margin-bottom: 12px;
-  }
-  .brand-mgr::-webkit-scrollbar { display: none; }
-  .brand-mgr > * { flex: none; }
-  #brand-chips { display: contents; }
-  .bchip {
-    /* display:contents parent puts these straight into the rail — the
-       overflow:hidden here would let flex-shrink clip them to nothing */
-    flex: none;
-    display: inline-flex; align-items: stretch; overflow: hidden;
-    border: 1px solid
-      color-mix(in srgb, hsl(var(--bh, 200), 45%, 50%) 45%, var(--rule));
-    border-radius: 999px; font-size: 13px; color: var(--ink);
-    background:
-      color-mix(in srgb, hsl(var(--bh, 200), 48%, 52%) 14%, var(--key));
-    min-height: 32px;
-  }
-  .bchip button {
-    border: none; background: none; color: inherit; font-size: 13px;
-    min-height: 30px; cursor: pointer;
-  }
-  .bchip .bf { padding: 0 3px 0 11px; }
-  .bchip .bf i {
-    font-style: normal; font-size: 11px; color: var(--dim); margin-left: 5px;
-  }
-  .bchip.on {
-    background:
-      color-mix(in srgb, hsl(var(--bh), 50%, 50%) 38%, var(--key));
-    border-color: hsl(var(--bh), 45%, 55%);
-  }
-  .bchip .bx {
-    min-width: 28px; padding: 0 8px 0 4px; color: var(--dim);
-    font-size: 15px; line-height: 1;
-  }
-  .bchip .bx:hover { color: var(--red); }
-  /* inside the pill, the global press-translate would poke outside */
-  .bchip button:active:not(:disabled) { transform: none; border-bottom-width: 1px; }
-  .bchip .bf:active:not(:disabled) { opacity: .6; }
-  .brand-add { display: inline-flex; gap: 6px; align-items: center; }
-  .brand-add input {
-    width: 86px; min-height: 30px; padding: 3px 10px; font-size: 13px;
-    border-radius: 999px; border-style: dashed; background: transparent;
-    transition: width .2s;
-  }
-  .brand-add input:focus,
-  .brand-add input:not(:placeholder-shown) {
-    width: 140px; border-style: solid;
-  }
-  .brand-add input:placeholder-shown + button { display: none; }
-  .brand-add button { min-height: 30px; border-radius: 999px; font-size: 13px; }
-  /* bean-head brand dot — same hash hue as the chips above */
-  .bdot {
-    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-    background: hsl(var(--bh), 48%, 52%); margin-right: 5px;
-  }
-
-  .brew { border-top: 1px solid var(--rule); }
-  .brew-head {
-    display: flex; align-items: center; gap: 8px;
-    padding: 9px 2px; font-size: 13px; cursor: pointer; user-select: none;
-    border-radius: 6px;
-  }
-  .brew-head .meta { color: var(--dim); white-space: nowrap; }
-  .brew-meta {
-    display: flex; flex-wrap: wrap; gap: 4px 10px;
-    align-items: center; min-width: 0; flex: 1;
-  }
-  .brew-side { flex: none; display: flex; align-items: center; gap: 2px; }
-  .stars { color: var(--rule); white-space: nowrap; cursor: pointer; display: inline-flex; }
-  .stars .on { color: var(--amber-fill); }
-  .stars [data-rate] {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 26px; min-height: 34px; font-size: 16px;
-  }
-  .fav { border: none; background: none; color: var(--rule);
-         font-size: 17px; min-height: 34px; min-width: 34px; padding: 0; }
-  .fav:active:not(:disabled) { transform: none; }
-  .fav.on { color: var(--red); }
-  .pop { animation: pop .3s cubic-bezier(.2,.7,.3,1.6); }
-  @keyframes pop { 50% { transform: scale(1.35); } }
-
-  .brew-detail {
-    display: grid; grid-template-columns: minmax(0,1fr) 190px;
-    gap: 14px; padding: 4px 4px 12px;
-  }
-  @media (max-width: 700px) { .brew-detail { grid-template-columns: 1fr; } }
-  .bd-plot { min-width: 0; }
-  .bd-plot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .bd-flow-choice { display: inline-flex; align-items: center; gap: 6px;
-                    color: var(--amber); font-size: 13px; font-weight: 500; }
-  .bd-flow-choice select { color: var(--amber); font-size: 13px; min-height: 36px;
-                           padding: 4px 28px 4px 8px; }
-  .bd-curve { height: 250px; min-width: 0; margin-top: 6px; }
-  .bd-caption { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
-  .bd-flow-stats { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 14px;
-                   color: var(--amber); }
-  .bd-flow-stats b { font-size: 25px; font-weight: 600; }
-  .bd-data { color: var(--dim); font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
-  .bd-data .v { color: var(--ink); }
-  .bd-data .note { width: 100%; font-size: 13px; min-height: 32px; padding: 5px 9px; }
-  .bd-data .cmp { width: 100%; text-align: left; min-height: 36px;
-                  padding: 4px 32px 4px 10px; font-size: 13px; }
-  .bd-data button { min-height: 32px; padding: 4px 10px; font-size: 13px; }
-
-  /* selection / reorder mode — entered by long-pressing a row */
-  #bean-bar {
-    display: flex; gap: 8px; margin-bottom: 10px; align-items: center;
-    position: sticky; top: 8px; z-index: 5;
-  }
-  #bean-bar[hidden] { display: none; }
-  #bean-bar button, #bean-bar select {
-    min-height: 38px; padding: 4px 12px; font-size: 13px; flex: none;
-  }
-  #bean-bar select { flex: 1; min-width: 0; padding-right: 32px; }
-  #bean-accordion.editing .bean-head,
-  #bean-accordion.editing .brew-head { padding-left: 6px; }
-  #bean-accordion.editing .bean-head::before,
-  #bean-accordion.editing .brew-head::before {
-    content: ''; flex: none; width: 17px; height: 17px; border-radius: 50%;
-    border: 1.5px solid var(--rule);
-  }
-  #bean-accordion.editing .bean-head.sel::before,
-  #bean-accordion.editing .brew-head.sel::before {
-    background: var(--amber-fill); border-color: var(--amber-fill);
-    box-shadow: inset 0 0 0 3px var(--key);
-  }
-  #bean-accordion.editing .bean-head.sel,
-  #bean-accordion.editing .brew-head.sel {
-    background: color-mix(in srgb, var(--amber-fill) 16%, transparent);
-  }
-  .bean.dragging { opacity: .55; }
-  #bean-accordion.dragging { touch-action: none; }
-  .empty { color: var(--dim); font-size: 14px; padding: 18px 14px; }
-
-  /* --- calibrate ----------------------------------------------------------------------- */
-  .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
-  .step {
-    display: flex; gap: 12px; padding: 12px 14px;
-    border-radius: 8px; background: var(--well);
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-  }
-  .step .num {
-    flex: none; width: 26px; height: 26px; border-radius: 50%;
-    border: 1.5px solid var(--dim); color: var(--dim); opacity: .55;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 13px; font-weight: 500; margin-top: 2px;
-    transition: border-color .2s, color .2s, background .2s, opacity .2s;
-  }
-  .step.current .num { border-color: var(--amber); color: var(--amber);
-                       opacity: 1; }
-  .step.done .num { border-color: var(--green); background: var(--green);
-                    color: var(--plate); opacity: 1; }
-  .step:not(.current) b { color: var(--dim); }
-  .step b { font-weight: 500; transition: color .2s; }
-  .step p { margin: 2px 0 10px; color: var(--dim); font-size: 13px; }
-  #cal-chip { font-size: 13px; font-weight: 500; margin-left: 8px; vertical-align: middle; }
-  #cal-chip.ok { color: var(--green); }
-  #cal-chip.warn { color: var(--amber); }
-  .step .row { display: flex; align-items: center; gap: 8px; }
-
-  /* --- data page ------------------------------------------------------------------------ */
-  .dsec { margin-bottom: 20px; }
-  .dsec h2 { font-size: 15px; font-weight: 500; margin: 0 0 6px; }
-  .dsec p { color: var(--dim); font-size: 13px; margin: 0 0 10px; }
-  .dsec .row { display: flex; gap: 8px; flex-wrap: wrap; }
-
-  /* --- label scanner --------------------------------------------------------------------- */
-  #scan-ov {
-    position: fixed; inset: 0; z-index: 80; background: #000;
-  }
-  #scan-ov[hidden] { display: none; }
-  #scan-video {
-    position: absolute; inset: 0; width: 100%; height: 100%;
-    object-fit: cover;
-  }
-  #scan-fx {
-    position: absolute; inset: 0; width: 100%; height: 100%;
-    pointer-events: none;
-  }
-  .scan-top {
-    position: absolute; top: 0; left: 0; right: 0;
-    display: flex; align-items: center; gap: 10px;
-    padding: calc(8px + env(safe-area-inset-top)) 12px 24px;
-    background: linear-gradient(rgb(0 0 0 / .6), transparent);
-  }
-  #scan-status {
-    flex: 1; text-align: center; color: #fff; font-size: 13px;
-    text-shadow: 0 1px 3px #000; min-width: 0;
-  }
-  .scan-x {
-    min-width: 42px; background: rgb(0 0 0 / .45); color: #fff;
-    border-color: rgb(255 255 255 / .2); border-bottom-width: 1px;
-  }
-  .scan-x.on { background: var(--amber-fill); color: #1F2326; }
-  .scan-bottom {
-    position: absolute; left: 0; right: 0;
-    bottom: calc(14px + env(safe-area-inset-bottom));
-    display: flex; justify-content: center; gap: 14px;
-  }
-  .scan-bottom button {
-    min-width: 110px; min-height: 48px; border-radius: 24px;
-    background: rgb(0 0 0 / .5); color: #fff;
-    border: 1px solid rgb(255 255 255 / .35); border-bottom-width: 1px;
-    backdrop-filter: blur(6px);
-  }
-  #scan-read {
-    background: var(--amber-fill); border-color: transparent;
-    color: #1F2326; font-weight: 600;
-  }
-  #scan-panel {
-    position: absolute; left: 0; right: 0; bottom: 0; max-height: 64%;
-    overflow-y: auto; overscroll-behavior: contain;
-    background: var(--plate); border-radius: 14px 14px 0 0;
-    padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
-    display: flex; flex-direction: column; gap: 10px;
-    box-shadow: 0 -8px 30px rgb(0 0 0 / .45);
-  }
-  #scan-panel[hidden] { display: none; }
-  .scan-fields {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px;
-  }
-  .scan-fields label { color: var(--dim); font-size: 12px; display: block; }
-  .scan-fields input {
-    width: 100%; margin-top: 3px; min-height: 36px; padding: 5px 9px;
-  }
-  .scan-fields .wide { grid-column: 1 / -1; }
-  #scan-lines, #scan-match { display: flex; flex-wrap: wrap; gap: 6px; }
-  .scan-line {
-    font-size: 13px; padding: 5px 10px; min-height: 32px;
-    border-radius: 999px; max-width: 100%;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .scan-line.tagged { border-color: var(--green); }
-  .scan-line i {
-    font-style: normal; color: var(--green);
-    margin-left: 5px; font-size: 11px;
-  }
-  .scan-line.match { border-color: var(--amber-fill); }
-  #scan-panel .row { display: flex; gap: 10px; }
-  #scan-panel .row button { flex: 1; min-height: 44px; }
-  #scan-save {
-    background: var(--amber-fill); border-color: transparent;
-    color: #1F2326; font-weight: 600;
-  }
-
-  /* --- toast ---------------------------------------------------------------------------- */
-  #toast {
-    position: fixed; left: 50%; bottom: calc(72px + env(safe-area-inset-bottom));
-    transform: translate(-50%, 8px); z-index: 60;
-    background: var(--ink); color: var(--plate);
-    display: flex; align-items: center; gap: 12px;
-    padding: 9px 16px; border-radius: 8px; font-size: 14px;
-    opacity: 0; pointer-events: none; max-width: min(90vw, 420px);
-    transition: opacity .25s, transform .25s;
-  }
-  #toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
-  #toast-act {
-    min-height: 28px; padding: 2px 8px; margin: -4px -8px -4px 0;
-    background: none; border: none; border-bottom-width: 0;
-    color: var(--amber-fill); font-weight: 600; font-size: 14px;
-  }
-  #toast-act:active:not(:disabled) { transform: none; }
-  #toast-act[hidden] { display: none; }
-
-  /* --- bean picker sheet ----------------------------------------------------- */
-  dialog#bean-sheet {
-    position: fixed; left: 0; right: 0; bottom: 0; top: auto;
-    margin: 0; padding: 0; max-width: none; width: 100%; max-height: 72vh;
-    border: none; border-radius: 16px 16px 0 0;
-    background: var(--plate); color: var(--ink);
-    box-shadow: 0 -8px 40px rgb(0 0 0 / .35);
-  }
-  dialog#bean-sheet::backdrop { background: rgb(0 0 0 / .4); }
-  .sheet {
-    display: flex; flex-direction: column; max-height: 72vh;
-    padding: 8px 16px calc(10px + env(safe-area-inset-bottom));
-  }
-  .sheet-grip {
-    width: 36px; height: 4px; border-radius: 2px;
-    background: var(--rule); margin: 2px auto 10px; flex: none;
-  }
-  .sheet-head { display: flex; gap: 8px; align-items: center; flex: none; }
-  .sheet-head input { flex: 1; min-width: 0; }
-  #bs-list {
-    overflow-y: auto; overscroll-behavior: contain;
-    margin: 10px -16px 0; padding: 0 16px;
-  }
-  .bs-row {
-    display: flex; align-items: center; gap: 10px; width: 100%;
-    min-height: 52px; padding: 8px 4px; text-align: left;
-    background: none; border: none; border-bottom-width: 0;
-    border-radius: 8px; color: var(--ink);
-  }
-  .bs-row:active:not(:disabled) { transform: none; }
-  .bs-row + .bs-row { border-top: 1px solid var(--rule); border-radius: 0; }
-  .bs-row .bname { font-size: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bs-row .bh-stat { margin-left: auto; }
-  .bs-row.sel { background: color-mix(in srgb, var(--amber-fill) 14%, transparent); }
-  .bs-row.sel::after { content: '✓'; color: var(--amber); font-weight: 600; flex: none; }
-  .bs-new {
-    border-top: 1px solid var(--rule);
-    color: var(--amber); font-weight: 500; font-size: 15px;
-  }
-
-  /* --- field suggestions ------------------------------------------------------ */
-  #sugg {
-    position: fixed; z-index: 85; max-width: calc(100vw - 24px);
-    display: flex; flex-wrap: wrap; gap: 6px;
-    background: var(--key); border: 1px solid var(--rule);
-    border-radius: 10px; padding: 8px;
-    box-shadow: 0 6px 24px rgb(0 0 0 / .18);
-    max-height: 40vh; overflow-y: auto;
-  }
-  #sugg[hidden] { display: none; }
-  .sg-chip {
-    min-height: 32px; padding: 3px 12px; font-size: 13px;
-    border-radius: 999px; background: var(--key);
-    border-color: var(--rule);
-  }
-
-  /* --- brew focus mode --------------------------------------------------------- */
-  .brewbar { display: none; }
-  body.focus { padding-left: 0; }
-  body.focus header, body.focus #tabbar,
-  body.focus .strip, body.focus .segrow, body.focus .setup,
-  body.focus .bezel, body.focus .panel-foot { display: none; }
-  body.focus main {
-    max-width: none;
-    padding: calc(8px + env(safe-area-inset-top))
-             calc(10px + env(safe-area-inset-right))
-             calc(8px + env(safe-area-inset-bottom))
-             calc(10px + env(safe-area-inset-left));
-  }
-  body.focus #page-weigh.active {
-    display: flex; flex-direction: column; gap: 10px; align-items: stretch;
-    height: calc(100vh - 16px); height: calc(100dvh - 16px);
-    height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
-  }
-  body.focus #page-weigh > section:first-child { display: contents; }
-  body.focus .brewbar {
-    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-areas: "clock exit" "weight flow" "ratio ratio" "progress progress";
-    align-items: center; gap: 6px 16px;
-    background: var(--well); border-radius: 12px;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12);
-    padding: 12px 16px;
-  }
-  .bb-clock { grid-area: clock; }
-  .bb-label { display: block; color: var(--dim); font-size: 12px; font-weight: 400; line-height: 1.4; }
-  .bb-weight { grid-area: weight; }
-  .bb-flow { grid-area: flow; color: var(--amber); }
-  .bb-flow .bb-label, .bb-flow .bb-u { color: var(--amber); }
-  .bb-ratio { grid-area: ratio; display: flex; align-items: baseline; gap: 8px;
-              color: var(--dim); font-size: 16px; }
-  .bb-time {
-    display: block; font-size: clamp(28px, 7vw, 38px); font-weight: 500;
-    font-variant-numeric: tabular-nums; line-height: 1;
-  }
-  .bb-cell { display: inline-flex; align-items: baseline; flex-wrap: wrap;
-             max-width: 100%; gap: 0 5px; }
-  .bb-v { font-size: clamp(34px, 9vw, 48px); font-weight: 500;
-          font-variant-numeric: tabular-nums; line-height: 1.05; }
-  .bb-flow .bb-v { font-size: clamp(46px, 12vw, 64px); font-weight: 600; }
-  .bb-u { color: var(--dim); font-size: 12px; }
-  .bb-prog {
-    grid-area: progress; display: flex; align-items: center; gap: 10px;
-    color: var(--dim); font-size: 12px;
-  }
-  .bb-prog:empty { display: none; }
-  .bb-track {
-    flex: 1; height: 6px; border-radius: 3px; background: var(--plate);
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / .12); overflow: hidden;
-  }
-  #bb-bar {
-    display: block; height: 100%; width: 0%;
-    background: var(--amber-fill); border-radius: 3px;
-    transition: width .3s ease, background .4s;
-  }
-  #bb-bar.full { background: var(--green); }
-  #bb-exit { grid-area: exit; justify-self: end; font-size: 13px; min-height: 44px; }
-  body.focus #page-weigh.active > section:last-child {
-    order: 1; flex: 1; min-height: 0;
-    display: flex; flex-direction: column;
-  }
-  body.focus .chart-panel {
-    display: flex; flex-direction: column; flex: 1; min-height: 0;
-  }
-  body.focus .chart-wrap { flex: 1; min-height: 0; }
-  body.focus .chart-wrap > #chart { height: auto; }
-  body.focus .panel-head { gap: 6px 10px; }
-  body.focus .panel-title { display: none; }
-  body.focus .keys { margin-top: 0; order: 2; }
-  body.focus .keys .key { height: 60px; }
-
-  .chart-tip {
-    position: absolute; z-index: 5; pointer-events: none;
-    background: var(--ink); color: var(--plate);
-    border-radius: 6px; font-size: 12px; line-height: 1.4;
-    font-variant-numeric: tabular-nums;
-    padding: 4px 8px; white-space: nowrap;
-  }
-  .u-legend { font-size: 11px; color: var(--dim); }
-  .u-cursor-x, .u-cursor-y { border-color: var(--dim) !important; }
-  /* horizontal drag drives the cursor readout; vertical stays page scroll */
-  .chart-wrap .u-over, .bd-curve .u-over { touch-action: pan-y; }
-
-  :focus-visible {
-    outline: 2px solid var(--amber-fill); outline-offset: 2px; border-radius: 4px;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-      animation-duration: .01ms !important;
-      transition-duration: .01ms !important;
-    }
-  }
-
-  /* --- phone landscape: icon rail on the left, slim header ----------------------
-     Screen height is the real scarcity; a bottom bar would eat a third of it
-     on a sideways phone. */
-  @media (orientation: landscape) and (max-height: 560px) and (min-width: 500px) {
-    body { padding-left: calc(64px + env(safe-area-inset-left)); }
-    #tabbar {
-      top: 0; right: auto; bottom: 0;
-      width: calc(64px + env(safe-area-inset-left));
-      flex-direction: column; gap: 2px;
-      border-top: none; border-right: 1px solid var(--rule);
-      padding: 8px 6px;
-      padding-left: calc(6px + env(safe-area-inset-left));
-      padding-right: 6px;
-    }
-    #tabbar a {
-      flex: none; flex-direction: column; gap: 2px;
-      min-height: 50px; padding: 5px 2px;
-      border-radius: 10px; font-size: 11px;
-    }
-    #tabbar svg { width: 21px; height: 21px; }
-    #tabbar a.active { background: var(--well); }
-    #tabbar a.active::before {
-      top: 22%; bottom: 22%; left: 0; right: auto;
-      width: 2px; height: auto; border-radius: 0 2px 2px 0;
-    }
-    header {
-      padding: 6px 12px 6px 14px;
-      border-bottom: 1px solid var(--rule);
-    }
-    header .logo { font-size: 22px; }
-    main {
-      padding: 8px 10px;
-      padding-bottom: calc(10px + env(safe-area-inset-bottom));
-      max-width: none;
-    }
-    body:has(:is(input:not([type=checkbox]), textarea):focus) #tabbar {
-      transform: translateX(-110%);
-    }
-    #page-weigh.active {
-      grid-template-columns: minmax(240px, 40vw) minmax(0, 1fr);
-      gap: 10px;
-    }
-    .chart-panel { position: sticky; top: 8px; }
-    .chart-wrap > #chart {
-      height: calc(100vh - 150px);
-      height: calc(100dvh - 150px); min-height: 120px;
-    }
-    #toast { bottom: calc(16px + env(safe-area-inset-bottom)); }
-
-    /* Keep every action in reach on a short viewport; no left navigation gutter. */
-    body.focus #page-weigh.active { flex-direction: row; }
-    body.focus #page-weigh > section:first-child {
-      display: flex; flex-direction: column; gap: 8px; min-height: 0;
-      width: clamp(240px, 36vw, 320px); flex: none;
-    }
-    body.focus .chart-panel { position: static; }
-    body.focus #page-weigh > section:last-child {
-      flex: 1; min-width: 0; display: flex; flex-direction: column;
-    }
-    body.focus .brewbar { padding: 10px 14px; flex: 1; gap: 4px 12px; container-type: inline-size; }
-    body.focus .bb-time { font-size: clamp(26px, 8vh, 36px); }
-    body.focus .bb-v { font-size: clamp(28px, 14cqw, 44px); }
-    body.focus .bb-flow .bb-v { font-size: clamp(36px, 18cqw, 60px); }
-    body.focus .keys { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; flex: none; }
-    body.focus .keys .key { height: 48px; min-width: 0; padding: 4px; font-size: 14px; }
-    body.focus .legend { display: flex; flex-wrap: wrap; gap: 8px; order: 0; flex-basis: auto; }
-    body.focus #rec-status { font-size: 12px; }
-    body.focus .chart-panel { padding: 10px 8px; }
-  }
-
-  /* --- desktop rail ≥ 960px (not phones — those need height too) ------------ */
-  @media (min-width: 960px) and (min-height: 520px) {
-    body { padding-left: 200px; }
-    #tabbar {
-      top: 0; right: auto; bottom: 0; width: 200px;
-      flex-direction: column; align-items: stretch;
-      border-top: none; border-right: 1px solid var(--rule);
-      padding: 14px 10px; padding-left: calc(10px + env(safe-area-inset-left));
-    }
-    #tabbar .logo {
-      display: block;
-      font-family: 'Ms Madi', 'Snell Roundhand', 'Segoe Script', cursive;
-      font-size: 32px; line-height: 1.15; color: var(--ink);
-      padding: 4px 10px 18px; white-space: nowrap;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme]) #tabbar .logo { color: var(--amber); }
-    }
-    :root[data-theme="dark"] #tabbar .logo { color: var(--amber); }
-    #tabbar a {
-      flex: none; flex-direction: row; gap: 12px;
-      justify-content: flex-start; text-align: left;
-      padding: 11px 12px; border-radius: 8px; font-size: 15px;
-      min-height: 44px;
-    }
-    #tabbar a.active { background: var(--well); }
-    #tabbar a.active::before {
-      top: 20%; bottom: 20%; left: 0; right: auto;
-      width: 2px; height: auto; border-radius: 0 2px 2px 0;
-    }
-    header .logo { display: none; }
-    main { padding-bottom: 24px; max-width: none; }
-    #page-weigh.active {
-      grid-template-columns: minmax(300px, 640px) minmax(0, 1fr);
-    }
-    #toast { bottom: 28px; }
-
-    body.focus { padding-left: 0; }
-    body.focus #page-weigh.active { flex-direction: row; }
-    body.focus #page-weigh > section:first-child {
-      display: flex; flex-direction: column; gap: 10px;
-      width: min(340px, 30vw); flex: none;
-    }
-    body.focus .brewbar { padding: 12px 18px; }
-    body.focus #page-weigh > section:last-child {
-      flex: 1; min-width: 0; display: flex; flex-direction: column;
-    }
-    body.focus .keys { grid-template-columns: 1fr 1fr; }
-    body.focus .keys .key { height: 64px; }
-  }
-
-  /* --- small phone tweaks ------------------------------------------------------ */
-  @media (max-width: 420px) {
-    main { padding: 10px; padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
-    header { padding: 8px 10px; }
-    header .logo { font-size: 24px; }
-    .keys .key { font-size: 14px; }
-  }
-</style>
+<link rel="stylesheet" href="./styles.css">
 </head>
 <body>
 
 <header>
   <span class="logo">coffee scale</span>
   <span class="spacer"></span>
-  <button id="btn-theme" data-mode="auto" aria-label="主题：跟随系统"
-          title="切换主题">
+  <button id="btn-install" class="small" type="button" hidden>安装应用</button>
+  <button id="btn-sound" class="iconbtn" type="button" data-on="1" aria-label="提示音：开" title="提示音">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M11 5L6 9H3v6h3l5 4V5z"/>
+      <path class="si-on" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a9 9 0 0 1 0 12"/>
+      <path class="si-off" d="M16 9l5 6M21 9l-5 6"/>
+    </svg>
+  </button>
+  <button id="btn-theme" class="iconbtn" type="button" data-mode="auto" aria-label="主题：跟随系统" title="切换主题">
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <g class="ti-auto"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5a7.5 7.5 0 0 1 0 15z"/></g>
       <g class="ti-light"><circle cx="12" cy="12" r="4.5"/><path d="M12 2.5v2.8M12 18.7v2.8M2.5 12h2.8M18.7 12h2.8M4.7 4.7l2 2M17.3 17.3l2 2M4.7 19.3l2-2M17.3 6.7l2-2"/></g>
       <g class="ti-dark"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5 8 8 0 1 0 20.5 14.5z"/></g>
     </svg>
   </button>
-  <button id="btn-ble" class="st-idle">连接秤</button>
+  <button id="btn-ble" class="st-idle" type="button">连接秤</button>
 </header>
 
 <nav id="tabbar" aria-label="页面">
@@ -1151,19 +64,61 @@
   <section class="page active" id="page-weigh">
     <section>
       <div class="brewbar" id="brewbar">
+        <div class="bb-top">
+          <span id="bb-bean"></span>
+          <button id="bb-sound" class="iconbtn textbtn" type="button" title="提示音" aria-label="提示音">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
+          </button>
+          <button id="bb-fs" class="iconbtn textbtn" type="button" title="全屏" aria-label="全屏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+          </button>
+          <button class="textbtn" id="bb-exit" type="button">退出专注</button>
+        </div>
         <div class="bb-clock"><span class="bb-label">计时</span><span class="bb-time" id="bb-time">0:00</span></div>
-        <div class="bb-weight"><span class="bb-label">重量</span><span class="bb-cell"><span class="bb-v" id="bb-w">0.0</span><span class="bb-u">g</span></span></div>
-        <div class="bb-flow"><span class="bb-label">实时流速</span><span class="bb-cell"><span class="bb-v" id="bb-f">0.0</span><span class="bb-u">g/s</span></span></div>
         <div class="bb-ratio"><span class="bb-label">粉水比</span><span id="bb-r">–</span></div>
-        <span class="bb-prog"><span class="bb-track"><i id="bb-bar"></i></span><span id="bb-target"></span></span>
-        <button class="textbtn" id="bb-exit" type="button">退出专注</button>
+        <div class="bb-weight"><span class="bb-label">重量</span><span class="bb-cell"><span class="bb-v" id="bb-w">0.0</span><span class="bb-u">g</span></span></div>
+        <div class="bb-flow">
+          <span class="bb-label">实时流速</span>
+          <span class="bb-cell"><span class="bb-v" id="bb-f">0.0</span><span class="bb-u">g/s</span></span>
+          <span class="bb-flow-track"><i id="bb-flow-fill"></i></span>
+        </div>
+        <span class="bb-prog"><span class="bb-track"><i id="bb-bar"></i></span><span id="bb-target"></span><span id="bb-delta"></span></span>
       </div>
+
       <div class="bezel" id="bezel">
+        <span class="bezel-led" aria-hidden="true"></span>
         <canvas id="screen" width="320" height="172" role="img" aria-label="秤屏幕镜像"></canvas>
         <div class="screen-off" id="screen-off">
           <span class="screen-off-msg" id="off-msg">秤未连接</span>
-          <button id="btn-off-connect">连接秤</button>
+          <div class="screen-off-actions">
+            <button id="btn-off-connect" type="button">连接秤</button>
+            <button id="btn-demo" type="button">体验模拟秤</button>
+          </div>
         </div>
+      </div>
+
+      <div id="guide-banner" hidden>
+        <div class="gb-top">
+          <span class="gb-pill" id="gb-stage">闷蒸</span>
+          <span class="gb-cd" id="gb-cd"></span>
+          <span class="gb-target" id="gb-target">→ 50 g</span>
+        </div>
+        <span class="gb-ice" id="gb-ice"></span>
+        <p class="gb-tip" id="gb-tip"></p>
+        <div class="gb-steps" id="gb-steps"></div>
+      </div>
+
+      <div id="sim-dock" hidden>
+        <button id="sim-pour" type="button" title="按住或按空格键注水">按住注水</button>
+        <span class="sim-rates" role="group" aria-label="模拟水流速度">
+          <button type="button" data-simrate="3">3</button>
+          <button type="button" data-simrate="5.5" class="on">5.5</button>
+          <button type="button" data-simrate="8.5">8.5</button>
+        </span>
+        <button id="sim-auto" class="small" type="button">演示冲煮</button>
+        <button id="sim-cup" class="small" type="button">放杯</button>
+        <button id="sim-speed" class="small" type="button">1×</button>
+        <button id="sim-exit" class="textbtn" type="button">退出</button>
       </div>
 
       <div class="strip" id="instruments">
@@ -1171,36 +126,51 @@
         <span class="ins"><span class="batt-body"><i id="batt-fill"></i></span><span id="v-batt">–</span></span>
         <span class="ins"><span class="bubble"><i id="bubble-dot"></i></span><span id="v-tilt">–</span></span>
         <span class="ins"><span id="cal-state">–</span></span>
-        <button id="btn-sleep" class="textbtn danger-text" disabled
+        <button id="btn-enter-focus" type="button" title="快捷键 F" disabled>专注</button>
+        <button id="btn-sleep" class="textbtn danger-text" type="button" disabled
                 title="关屏并关闭蓝牙，双击秤体或按 MODE 键唤醒">关机</button>
       </div>
 
       <div class="keys">
-        <button id="btn-tare" class="key" title="快捷键 T" disabled>去皮</button>
-        <button id="btn-long" class="key" title="快捷键 L" disabled>开始计时</button>
-        <button id="btn-reset" class="key" disabled>复位</button>
+        <button id="btn-tare" class="key" type="button" title="快捷键 T" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17h14M12 4v9m0 0-3.5-3.5M12 13l3.5-3.5"/></svg>
+          <span>去皮</span><kbd>T</kbd>
+        </button>
+        <button id="btn-long" class="key" type="button" title="快捷键 L" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="7.5"/><path d="M12 9v4l2.5 1.5M9.5 3h5"/></svg>
+          <span id="btn-long-lbl">开始计时</span><kbd>L</kbd>
+        </button>
+        <button id="btn-reset" class="key" type="button" title="快捷键 R" disabled>
+          <span>复位</span><kbd>R</kbd>
+        </button>
       </div>
 
       <div class="segrow">
         <span class="seg-label">模式</span>
         <div class="seg" id="seg-mode" role="radiogroup" aria-label="模式">
           <span class="thumb"></span>
-          <button role="radio" data-v="0" aria-checked="false" disabled>称重</button>
-          <button role="radio" data-v="1" aria-checked="false" disabled>冲煮</button>
+          <button type="button" role="radio" data-v="0" aria-checked="false" disabled>称重</button>
+          <button type="button" role="radio" data-v="1" aria-checked="false" disabled>冲煮</button>
         </div>
         <span class="seg-label">单位</span>
         <div class="seg" id="seg-unit" role="radiogroup" aria-label="单位">
           <span class="thumb"></span>
-          <button role="radio" data-v="0" aria-checked="false" disabled>g</button>
-          <button role="radio" data-v="1" aria-checked="false" disabled>oz</button>
+          <button type="button" role="radio" data-v="0" aria-checked="false" disabled>g</button>
+          <button type="button" role="radio" data-v="1" aria-checked="false" disabled>oz</button>
         </div>
       </div>
 
       <div class="well setup">
-        <button id="bean-pick" class="picker empty" type="button" aria-haspopup="dialog">
-          <span class="pk-name" id="bean-pick-name">选择豆子</span>
-          <span class="pk-sub" id="bean-pick-sub"></span>
-        </button>
+        <div class="pick-grid">
+          <button id="bean-pick" class="picker empty" type="button" aria-haspopup="dialog">
+            <span class="pk-name" id="bean-pick-name">选择豆子</span>
+            <span class="pk-sub" id="bean-pick-sub"></span>
+          </button>
+          <button id="recipe-pick" class="picker empty" type="button" aria-haspopup="dialog">
+            <span class="pk-name" id="recipe-pick-name">自由冲煮</span>
+            <span class="pk-sub" id="recipe-pick-sub">选择分段注水引导</span>
+          </button>
+        </div>
         <div class="setup-row">
           <span class="fld-label">粉量</span>
           <span class="stepper">
@@ -1209,7 +179,7 @@
             <button type="button" data-step="0.1" aria-label="粉量加 0.1">+</button>
           </span>
           <span class="dim">g</span>
-          <button id="btn-weigh" class="small" disabled
+          <button id="btn-weigh" class="small" type="button" disabled
                   title="把咖啡粉放上秤后点此，用当前读数作粉量">用读数</button>
         </div>
         <div class="setup-row">
@@ -1221,6 +191,16 @@
           </span>
           <span class="dim">目标 <b id="v-target">–</b> g</span>
           <span class="ratio"><span class="dim">当前</span> <span id="v-ratio">–</span></span>
+        </div>
+        <div class="live-meter">
+          <div class="lm-item">
+            <div class="lm-head"><span>目标进度</span><b id="live-prog-txt">–</b></div>
+            <div class="lm-track"><i id="live-prog-bar"></i></div>
+          </div>
+          <div class="lm-item">
+            <div class="lm-head"><span>实时流速</span><b id="live-flow-txt">0.0 g/s</b></div>
+            <div class="lm-track lm-flow-track"><span class="lm-sweet" title="手冲甜区 4–8 g/s"></span><i id="live-flow-bar"></i></div>
+          </div>
         </div>
       </div>
       <span id="sr-live" class="sr" aria-live="polite"></span>
@@ -1234,6 +214,7 @@
             <span class="chip"><i class="chip-line ink"></i>重量 g</span>
             <span class="chip"><i class="chip-line amber"></i>流速 g/s</span>
             <span class="chip" id="chip-ref" hidden><i class="chip-line ref"></i>参考</span>
+            <span class="chip" id="chip-guide" hidden><i class="chip-line guide"></i>引导</span>
           </span>
           <span class="spacer"></span>
           <span id="rec-status"><i class="rec-dot"></i><span id="rec-txt"></span></span>
@@ -1241,15 +222,15 @@
             <input type="checkbox" id="chart-toggle" checked aria-label="显示曲线"><span class="knob"></span>
           </label>
         </div>
-        <div class="chart-wrap"><div id="chart"></div><div id="chart-empty">连接秤后显示实时曲线</div></div>
+        <div class="chart-wrap"><div id="chart"></div><div id="chart-empty">连接秤或点击「体验模拟秤」显示实时曲线</div></div>
         <div class="panel-foot">
           <label class="autotimer" title="检测到持续注水时自动开始计时；计时开始后自动录制">
             <input type="checkbox" id="autotimer-toggle">注水自动计时
           </label>
           <span id="rec-info"></span>
           <span class="spacer"></span>
-          <button id="btn-dl" disabled>下载数据</button>
-          <button id="btn-clear">清空曲线</button>
+          <button id="btn-dl" type="button" disabled>下载数据</button>
+          <button id="btn-clear" type="button">清空曲线</button>
         </div>
       </div>
     </section>
@@ -1259,6 +240,12 @@
   <section class="page" id="page-beans">
     <div class="wide">
       <h1>豆子</h1>
+      <div class="lib-overview" id="lib-overview">
+        <span class="stat-pill"><b id="ov-beans">0</b><span>支豆子</span></span>
+        <span class="stat-pill"><b id="ov-brews">0</b><span>次冲煮</span></span>
+        <span class="stat-pill"><b id="ov-favs">0</b><span>♥ 收藏</span></span>
+        <button id="filter-fav" type="button" aria-pressed="false">♥ 仅看收藏</button>
+      </div>
       <form id="bean-form">
         <input type="text" id="bean-name" placeholder="新豆子名称" autocomplete="off">
         <button type="submit" id="btn-addbean" disabled>添加</button>
@@ -1297,13 +284,23 @@
   <section class="page" id="page-cal">
     <div class="narrow">
       <h1>校准<span id="cal-chip" class="chip">–</span></h1>
+      <div class="well cal-monitor" id="cal-monitor">
+        <div>
+          <span class="dim" style="font-size:12px;display:block">实时读数</span>
+          <span class="cal-live-w" id="cal-live-w">–</span>
+        </div>
+        <div class="cal-live-meta">
+          <span id="cal-live-stable">未连接</span>
+          <span id="cal-live-tilt">倾角 –</span>
+        </div>
+      </div>
       <ol class="steps">
         <li class="step current" id="step-zero">
           <span class="num">1</span>
           <div>
             <b>清空秤盘</b>
             <p>移走秤盘上的所有东西，等读数稳定。</p>
-            <button id="btn-calzero" disabled>记录零点</button>
+            <button id="btn-calzero" type="button" disabled>记录零点</button>
           </div>
         </li>
         <li class="step" id="step-span">
@@ -1318,7 +315,13 @@
                 <button type="button" data-step="1" aria-label="砝码质量加 1">+</button>
               </span>
               <span class="dim">g</span>
-              <button id="btn-calspan" disabled>记录量程</button>
+              <button id="btn-calspan" type="button" disabled>记录量程</button>
+            </div>
+            <div class="cal-presets">
+              <button type="button" data-calmass="50">50g</button>
+              <button type="button" data-calmass="100">100g</button>
+              <button type="button" data-calmass="200">200g</button>
+              <button type="button" data-calmass="500">500g</button>
             </div>
           </div>
         </li>
@@ -1330,49 +333,68 @@
   <!-- ==================== 数据 ==================== -->
   <section class="page" id="page-data">
     <div class="narrow">
-      <h1>数据</h1>
+      <h1>数据与偏好</h1>
       <div class="dsec">
-        <h2>冲煮</h2>
-        <p>计时开始后，称重页切换到大字的专注视图，隐藏导航和设置；计时复位后自动恢复。
-           任何时候双击屏幕镜像也可以手动进入。</p>
-        <label class="autotimer">
-          <input type="checkbox" id="focus-toggle">计时时进入专注视图
-        </label>
-      </div>
-      <div class="dsec">
-        <h2>备份</h2>
-        <p>导出全部豆子与冲煮记录为一个 JSON 文件。导入时按 id 合并，同 id 的记录会被覆盖。</p>
-        <div class="row">
-          <button id="btn-export">导出备份</button>
-          <button id="btn-import">导入备份</button>
-          <button id="btn-brewcsv">冲煮 CSV</button>
+        <h2>冲煮体验</h2>
+        <p>计时开始后称重页切换为大字专注视图；计时复位保存后弹出即时品鉴卡。</p>
+        <div class="toggles">
+          <label class="autotimer"><input type="checkbox" id="focus-toggle">计时时进入专注视图</label>
+          <label class="autotimer"><input type="checkbox" id="autotasting-toggle">冲煮完成后弹出品鉴卡</label>
+          <label class="autotimer"><input type="checkbox" id="sound-toggle">配方阶段与目标到达提示音</label>
         </div>
       </div>
       <div class="dsec">
-        <h2>清除</h2>
+        <h2>虚拟模拟秤</h2>
+        <p>手边没有实体秤时，用内置 20 Hz 虚拟秤体验实时曲线、配方分段引导、专注模式与分享卡片。</p>
         <div class="row">
-          <button id="btn-clearbrews" class="danger-text">清空全部冲煮记录</button>
+          <button id="btn-data-demo" type="button">启动虚拟模拟秤</button>
         </div>
       </div>
       <div class="dsec">
         <h2>外观</h2>
-        <select id="theme-sel" aria-label="主题">
+        <div class="seg seg3" id="seg-theme" role="radiogroup" aria-label="主题">
+          <span class="thumb"></span>
+          <button type="button" role="radio" data-theme-v="" aria-checked="true">跟随系统</button>
+          <button type="button" role="radio" data-theme-v="light" aria-checked="false">浅色</button>
+          <button type="button" role="radio" data-theme-v="dark" aria-checked="false">深色</button>
+        </div>
+        <select id="theme-sel" aria-label="主题" hidden>
           <option value="">跟随系统</option>
           <option value="light">浅色</option>
           <option value="dark">深色</option>
         </select>
       </div>
       <div class="dsec">
-        <h2>库</h2>
-        <p id="lib-stats">–</p>
+        <h2>备份与导出</h2>
+        <p>导出全部豆子、冲煮记录、常用品牌与自定义配方为 JSON；或导出表格友好的冲煮 CSV。</p>
+        <div class="row">
+          <button id="btn-export" type="button">导出备份</button>
+          <button id="btn-import" type="button">导入备份</button>
+          <button id="btn-brewcsv" type="button">冲煮 CSV</button>
+        </div>
       </div>
       <div class="dsec">
-        <h2>关于</h2>
-        <p>通过 Web 蓝牙连接，需要 Chrome 或 Edge；Linux 需开启
-           chrome://flags/#enable-experimental-web-platform-features。
-           授权过的秤会自动重连。冲煮计时开始时自动录制，暂停计时同时暂停录制，复位计时后保存；
-           称重页的"注水自动计时"开启时，检测到持续注水会自动开始计时。<br>
-           快捷键：T 去皮，L 计时，R 复位，M 切换模式。</p>
+        <h2>离线与存储</h2>
+        <p id="lib-stats">–</p>
+        <p id="cache-stats">检查离线缓存…</p>
+        <div class="row">
+          <button id="btn-data-install" type="button" hidden>安装到桌面</button>
+          <button id="btn-clearocr" type="button">清理 OCR 模型缓存</button>
+          <button id="btn-clearbrews" type="button" class="danger-text">清空全部冲煮记录</button>
+        </div>
+      </div>
+      <div class="dsec">
+        <h2>快捷键与连接说明</h2>
+        <p>通过 Web 蓝牙连接，需要 Chrome 或 Edge（Linux 需开启 chrome://flags/#enable-experimental-web-platform-features）。已授权过的秤会自动重连。</p>
+        <div class="shortcut-grid">
+          <span><kbd>T</kbd> 去皮</span>
+          <span><kbd>L</kbd> 开始/暂停计时</span>
+          <span><kbd>R</kbd> 复位计时</span>
+          <span><kbd>M</kbd> 切换模式</span>
+          <span><kbd>F</kbd> 专注视图</span>
+          <span><kbd>Space</kbd> 模拟注水</span>
+          <span><kbd>?</kbd> 快捷键列表</span>
+        </div>
       </div>
     </div>
   </section>
@@ -1380,16 +402,99 @@
 
 <div id="toast" role="status" aria-live="polite"><span id="toast-msg"></span><button id="toast-act" type="button" hidden></button></div>
 
-<!-- weigh-page bean picker: recent-first list with search; typing a new name creates it -->
-<dialog id="bean-sheet" aria-label="选择豆子">
+<!-- weigh-page bean picker -->
+<dialog id="bean-sheet" class="sheet-dlg" aria-label="选择豆子">
   <div class="sheet">
     <div class="sheet-grip" aria-hidden="true"></div>
     <div class="sheet-head">
       <input type="search" id="bs-q" placeholder="搜索，或输入新豆子名称" autocomplete="off"
              enterkeyhint="go" aria-label="搜索豆子">
+      <button class="small" id="btn-bs-scan" type="button">扫标签</button>
       <button class="textbtn" id="bs-close" type="button" autofocus>取消</button>
     </div>
     <div id="bs-list" role="listbox" aria-label="豆子"></div>
+  </div>
+</dialog>
+
+<!-- recipe picker & custom recipe builder -->
+<dialog id="recipe-sheet" class="sheet-dlg" aria-label="选择冲煮配方">
+  <div class="sheet">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2>冲煮配方引导</h2>
+      <button class="small" id="rs-new-btn" type="button">＋ 新建配方</button>
+      <button class="textbtn" id="rs-close" type="button" autofocus>关闭</button>
+    </div>
+    <div class="sheet-body">
+      <div id="rs-list"></div>
+      <form id="rs-editor" class="rc-editor" hidden>
+        <input type="text" id="rs-name" placeholder="配方名称（如：浅烘 V60 三段）" required autocomplete="off">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label style="font-size:12px;color:var(--dim)">默认粉水比 1:<input type="number" id="rs-ratio" value="15" min="1" step="0.5" style="width:100%;margin-top:3px"></label>
+          <label style="font-size:12px;color:var(--dim)">总时长 (s)<input type="number" id="rs-total" value="150" min="15" step="5" style="width:100%;margin-top:3px"></label>
+        </div>
+        <div id="rs-stages-box"></div>
+        <div style="display:flex;gap:8px">
+          <button type="button" id="rs-add-stage" class="small">＋ 添加一段</button>
+          <span class="spacer"></span>
+          <button type="button" id="rs-cancel-edit" class="textbtn">取消</button>
+          <button type="submit" class="small primary">保存配方</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</dialog>
+
+<!-- post-brew instant tasting card -->
+<dialog id="tasting-sheet" class="sheet-dlg" aria-label="冲煮品鉴卡">
+  <div class="sheet">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="ts-title">冲煮完成</h2>
+      <button class="textbtn" id="ts-close" type="button" autofocus>关闭</button>
+    </div>
+    <div class="sheet-body">
+      <div class="ts-hero" id="ts-summary"></div>
+      <div class="phase-strip" id="ts-phases" style="margin-bottom:10px"></div>
+      <div class="ts-rate-row">
+        <span class="stars" id="ts-stars" aria-label="评分"></span>
+        <button class="fav" id="ts-fav" type="button" aria-pressed="false" aria-label="收藏参考">♥</button>
+      </div>
+      <div class="ts-grid">
+        <label>水温 °C<input type="number" id="ts-temp" min="50" max="100" step="1" placeholder="92"></label>
+        <label>研磨度<input type="text" id="ts-grind" placeholder="C40 24格" autocomplete="off"></label>
+        <label>滤杯<input type="text" id="ts-brewer" placeholder="V60" autocomplete="off"></label>
+      </div>
+      <div class="ts-tags" id="ts-tags"></div>
+      <textarea id="ts-note" rows="2" placeholder="记录风味、酸甜苦平衡或下次改进方向…" style="width:100%"></textarea>
+      <div class="ts-actions">
+        <button id="ts-share" type="button">分享卡片</button>
+        <button id="ts-save" type="button" class="primary">完成</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- keyboard shortcuts cheat sheet -->
+<dialog id="shortcuts-sheet" class="sheet-dlg" aria-label="快捷键一览">
+  <div class="sheet">
+    <div class="sheet-grip" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2>键盘快捷键</h2>
+      <button class="textbtn" id="sc-close" type="button" autofocus>关闭</button>
+    </div>
+    <div class="sheet-body">
+      <div class="shortcut-grid" style="grid-template-columns:1fr 1fr;gap:12px">
+        <span><kbd>T</kbd> 去皮</span>
+        <span><kbd>L</kbd> 开始 / 暂停计时</span>
+        <span><kbd>R</kbd> 复位计时</span>
+        <span><kbd>M</kbd> 切换称重/冲煮模式</span>
+        <span><kbd>F</kbd> 进入/退出专注视图</span>
+        <span><kbd>Space</kbd> 模拟秤按住注水</span>
+        <span><kbd>?</kbd> 打开本快捷键列表</span>
+        <span><kbd>Esc</kbd> 关闭弹窗</span>
+      </div>
+    </div>
   </div>
 </dialog>
 
@@ -1401,10 +506,11 @@
   <video id="scan-video" playsinline muted autoplay></video>
   <canvas id="scan-fx"></canvas>
   <canvas id="scan-cap" hidden></canvas>
+  <div class="scan-frame" aria-hidden="true"></div>
   <div class="scan-top">
-    <button id="scan-close" class="scan-x" aria-label="关闭">✕</button>
+    <button id="scan-close" class="scan-x" type="button" aria-label="关闭">✕</button>
     <span id="scan-status"></span>
-    <button id="scan-torch" class="scan-x" hidden title="补光灯" aria-label="补光灯">◐</button>
+    <button id="scan-torch" class="scan-x" type="button" hidden title="补光灯" aria-label="补光灯">◐</button>
   </div>
   <div class="scan-bottom">
     <button id="scan-file" type="button">相册</button>
