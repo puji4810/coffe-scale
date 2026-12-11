@@ -104,6 +104,34 @@ export function saveCustomRecipes(list) {
     } catch { /* quota or non-browser env */ }
 }
 
+export function upsertCustomRecipe(list, recipe) {
+    if (!recipe || !recipe.id) return Array.isArray(list) ? [...list] : [];
+    const base = Array.isArray(list) ? list : [];
+    const idx = base.findIndex(r => r.id === recipe.id);
+    if (idx === -1) return [...base, recipe];
+    return base.map((r, i) => (i === idx ? recipe : r));
+}
+
+export function deleteCustomRecipe(list, id) {
+    return (Array.isArray(list) ? list : []).filter(r => r.id !== id);
+}
+
+export function shiftBloomDuration(stages, newBloomS) {
+    const src = Array.isArray(stages) ? stages.map(s => ({ ...s })) : [];
+    if (src.length < 2) return { stages: src, delta: 0 };
+    src.sort((a, b) => (Number(a.atS) || 0) - (Number(b.atS) || 0));
+    const oldSecond = Number(src[1].atS) || 0;
+    const clampedNew = Math.max(5, Math.round(Number(newBloomS) || 0));
+    const delta = clampedNew - oldSecond;
+    src[1].atS = clampedNew;
+    for (let i = 2; i < src.length; i++) {
+        const prev = Number(src[i - 1].atS) || 0;
+        const shifted = (Number(src[i].atS) || 0) + delta;
+        src[i].atS = Math.max(prev + 1, shifted);
+    }
+    return { stages: src, delta };
+}
+
 export function allRecipes(custom = loadCustomRecipes()) {
     return [...BUILTIN_RECIPES, ...custom];
 }
@@ -115,13 +143,16 @@ export function getRecipe(id, custom = loadCustomRecipes()) {
 const round1 = v => Math.round(v * 10) / 10;
 
 /// Scale a recipe's fractional stages against dose & totalTargetG.
+/// Supports both total-water percentage (`pct`), coffee-dose multiplier (`doseMult`),
+/// and `toTarget: true` (pour to waterTargetG).
 /// For iced pour-over, icePct of totalTargetG is ice in the server, and the
 /// remaining (1 - icePct) is hot water tracked on the scale.
 export function resolveStages(recipe, dose, totalTargetG) {
     const r = recipe || BUILTIN_RECIPES[0];
+    const safeDose = Number.isFinite(Number(dose)) && Number(dose) > 0 ? Number(dose) : 18;
     const safeTarget = Number.isFinite(totalTargetG) && totalTargetG > 0
         ? totalTargetG
-        : Math.max(0, (Number(dose) || 18) * (r.defaultRatio || 15));
+        : Math.max(0, safeDose * (r.defaultRatio || 15));
     const icePct = Math.max(0, Math.min(0.8, Number(r.icePct) || 0));
     const iceG = icePct > 0 ? round1(safeTarget * icePct) : 0;
     const waterTargetG = round1(safeTarget - iceG);
@@ -133,8 +164,17 @@ export function resolveStages(recipe, dose, totalTargetG) {
         const next = rawStages[i + 1];
         const startS = Math.max(0, Number(s.atS) || 0);
         const endS = next ? Math.max(startS + 1, Number(next.atS) || startS + 1) : Math.max(startS + 5, totalS);
-        const pct = Math.max(0, Math.min(1, Number(s.pct) ?? 1));
-        const targetG = round1(waterTargetG * pct);
+        let targetG;
+        if (s.isDrawdown) {
+            targetG = prevTarget;
+        } else if (s.toTarget) {
+            targetG = waterTargetG;
+        } else if (Number.isFinite(Number(s.doseMult)) && Number(s.doseMult) > 0) {
+            targetG = round1(Math.max(prevTarget, Math.min(waterTargetG, safeDose * Number(s.doseMult))));
+        } else {
+            const pct = Math.max(0, Math.min(1, Number(s.pct) ?? 1));
+            targetG = round1(waterTargetG * pct);
+        }
         const deltaG = round1(Math.max(0, targetG - prevTarget));
         prevTarget = targetG;
         return {

@@ -97,6 +97,17 @@
         </div>
       </div>
 
+      <div class="well live-meter">
+        <div class="lm-item">
+          <div class="lm-head"><span>目标进度</span><b id="live-prog-txt">–</b></div>
+          <div class="lm-track"><i id="live-prog-bar"></i></div>
+        </div>
+        <div class="lm-item">
+          <div class="lm-head"><span>实时流速</span><b id="live-flow-txt">0.0 g/s</b></div>
+          <div class="lm-track lm-flow-track"><span class="lm-sweet" title="手冲甜区 4–8 g/s"></span><i id="live-flow-bar"></i></div>
+        </div>
+      </div>
+
       <div id="guide-banner" hidden>
         <div class="gb-top">
           <span class="gb-pill" id="gb-stage">闷蒸</span>
@@ -126,9 +137,11 @@
         <span class="ins"><span class="batt-body"><i id="batt-fill"></i></span><span id="v-batt">–</span></span>
         <span class="ins"><span class="bubble"><i id="bubble-dot"></i></span><span id="v-tilt">–</span></span>
         <span class="ins"><span id="cal-state">–</span></span>
-        <button id="btn-enter-focus" type="button" title="快捷键 F" disabled>专注</button>
-        <button id="btn-sleep" class="textbtn danger-text" type="button" disabled
-                title="关屏并关闭蓝牙，双击秤体或按 MODE 键唤醒">关机</button>
+        <span class="strip-actions">
+          <button id="btn-enter-focus" type="button" title="快捷键 F" disabled>专注</button>
+          <button id="btn-sleep" class="textbtn danger-text" type="button" disabled
+                  title="关屏并关闭蓝牙，双击秤体或按 MODE 键唤醒">关机</button>
+        </span>
       </div>
 
       <div class="keys">
@@ -192,16 +205,6 @@
           <span class="dim">目标 <b id="v-target">–</b> g</span>
           <span class="ratio"><span class="dim">当前</span> <span id="v-ratio">–</span></span>
         </div>
-        <div class="live-meter">
-          <div class="lm-item">
-            <div class="lm-head"><span>目标进度</span><b id="live-prog-txt">–</b></div>
-            <div class="lm-track"><i id="live-prog-bar"></i></div>
-          </div>
-          <div class="lm-item">
-            <div class="lm-head"><span>实时流速</span><b id="live-flow-txt">0.0 g/s</b></div>
-            <div class="lm-track lm-flow-track"><span class="lm-sweet" title="手冲甜区 4–8 g/s"></span><i id="live-flow-bar"></i></div>
-          </div>
-        </div>
       </div>
       <span id="sr-live" class="sr" aria-live="polite"></span>
     </section>
@@ -210,11 +213,11 @@
       <div class="well chart-panel">
         <div class="panel-head">
           <span class="panel-title">曲线</span>
-          <span class="legend">
-            <span class="chip"><i class="chip-line ink"></i>重量 g</span>
-            <span class="chip"><i class="chip-line amber"></i>流速 g/s</span>
-            <span class="chip" id="chip-ref" hidden><i class="chip-line ref"></i>参考</span>
-            <span class="chip" id="chip-guide" hidden><i class="chip-line guide"></i>引导</span>
+          <span class="legend" id="chart-legend">
+            <button type="button" class="chip legend-btn" data-series="1" aria-pressed="true"><i class="chip-line ink"></i>重量 g</button>
+            <button type="button" class="chip legend-btn" data-series="2" aria-pressed="true"><i class="chip-line amber"></i>流速 g/s</button>
+            <button type="button" class="chip legend-btn" id="chip-ref" data-series="3" aria-pressed="true" hidden><i class="chip-line ref"></i>参考</button>
+            <button type="button" class="chip legend-btn" id="chip-guide" data-series="4" aria-pressed="true" hidden><i class="chip-line guide"></i>引导</button>
           </span>
           <span class="spacer"></span>
           <span id="rec-status"><i class="rec-dot"></i><span id="rec-txt"></span></span>
@@ -428,17 +431,32 @@
     <div class="sheet-body">
       <div id="rs-list"></div>
       <form id="rs-editor" class="rc-editor" hidden>
+        <div class="rc-editor-head">
+          <b id="rs-editor-title">新建配方</b>
+          <select id="rs-wmode" aria-label="水量模式">
+            <option value="mult">按粉重倍数 (×粉)</option>
+            <option value="pct">按水量占比 (%)</option>
+          </select>
+        </div>
         <input type="text" id="rs-name" placeholder="配方名称（如：浅烘 V60 三段）" required autocomplete="off">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-          <label style="font-size:12px;color:var(--dim)">默认粉水比 1:<input type="number" id="rs-ratio" value="15" min="1" step="0.5" style="width:100%;margin-top:3px"></label>
-          <label style="font-size:12px;color:var(--dim)">总时长 (s)<input type="number" id="rs-total" value="150" min="15" step="5" style="width:100%;margin-top:3px"></label>
+        <input type="text" id="rs-sub" placeholder="简介（可选，如：高甜清晰度）" autocomplete="off">
+        <div class="rc-params">
+          <label>默认粉水比 1:<input type="number" id="rs-ratio" value="15" min="1" step="0.5"></label>
+          <label>焖蒸时间 (s)<input type="number" id="rs-bloom" value="40" min="5" step="5"></label>
+          <label>总时长 (s)<input type="number" id="rs-total" value="150" min="15" step="5"></label>
+          <label>冰量占比 (%)<input type="number" id="rs-ice" value="0" min="0" max="70" step="5"></label>
+        </div>
+        <div id="rs-preview" class="rc-preview"></div>
+        <div class="rc-stage-head">
+          <span>阶段</span><span>开始 s</span><span id="rs-val-head">累计 ×粉</span><span>滴滤</span><span></span>
         </div>
         <div id="rs-stages-box"></div>
-        <div style="display:flex;gap:8px">
-          <button type="button" id="rs-add-stage" class="small">＋ 添加一段</button>
+        <div class="rc-editor-actions">
+          <button type="button" id="rs-add-stage" class="small">＋ 注水段</button>
+          <button type="button" id="rs-add-drawdown" class="small">＋ 滴滤</button>
           <span class="spacer"></span>
           <button type="button" id="rs-cancel-edit" class="textbtn">取消</button>
-          <button type="submit" class="small primary">保存配方</button>
+          <button type="submit" id="rs-save-btn" class="small primary">保存配方</button>
         </div>
       </form>
     </div>

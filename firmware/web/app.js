@@ -11,8 +11,9 @@ import { ScaleLink } from './ble.js';
 import * as DB from './store.js';
 import { initScan } from './scan.js';
 import {
-    loadCustomRecipes, saveCustomRecipes, allRecipes, getRecipe,
-    resolveStages, activeStage, recipeCurve,
+    BUILTIN_RECIPES, loadCustomRecipes, saveCustomRecipes, allRecipes, getRecipe,
+    resolveStages, activeStage, recipeCurve, upsertCustomRecipe, deleteCustomRecipe,
+    shiftBloomDuration,
 } from './recipes.js';
 import { detectPourPhases } from './pour_phases.js';
 import {
@@ -333,15 +334,20 @@ function showFrame(m, tMs) {
     Screen.update(m);
     screenDirtyUntil = performance.now() + 300;
     const s = m.snap;
-    const timerRestarted = s.timerState === 1 &&
-        (lastTimerState !== 1 || s.timerMs < lastTimerMs);
+    const timerFreshStart = s.timerState === 1 &&
+        (lastTimerState === 0 || s.timerMs < lastTimerMs);
     lastGrams = s.grams;
     lastFlowGps = s.flowGps;
     lastTimerMs = s.timerMs;
     lastTimerState = s.timerState;
-    chart.push(tMs, s.grams, s.flowGps);
-    if (timerRestarted) {
-        chart.ghostBase = chart.secOf(tMs) - s.timerMs / 1000;
+    if (s.timerState === 1) {
+        if (timerFreshStart) {
+            chart.clear();
+            chart.ghostBase = 0;
+        } else if (!chart.x.length) {
+            chart.ghostBase = 0;
+        }
+        chart.pushAtSec(s.timerMs / 1000, s.grams, s.flowGps);
     }
 
     const dose = doseVal();
@@ -548,9 +554,21 @@ function updateChartHint() {
     const el = $('chart-empty');
     if (chart.x.length) { el.hidden = true; return; }
     el.hidden = false;
-    setTxt(el, live ? '等待数据…' : '连接秤或点击「体验模拟秤」显示实时曲线');
+    setTxt(el, live
+        ? (autoTimerEl?.checked ? '开始计时或注水后自动绘制曲线' : '开始计时后自动绘制曲线')
+        : '连接秤或点击「体验模拟秤」显示实时曲线');
 }
 function clearChart() { chart.clear(); updateChartHint(); }
+
+$('chart-legend')?.addEventListener('click', e => {
+    const btn = e.target.closest('button[data-series]');
+    if (!btn) return;
+    const idx = +btn.dataset.series;
+    const show = btn.classList.contains('off');
+    btn.classList.toggle('off', !show);
+    btn.setAttribute('aria-pressed', String(show));
+    chart.setSeriesVisible(idx, show);
+});
 
 setInterval(() => {
     const el = $('sr-live');
@@ -597,7 +615,7 @@ $('page-weigh').addEventListener('pointerdown', e => {
     b.classList.remove('nudge'); void b.offsetWidth; b.classList.add('nudge');
 });
 $('btn-sleep').onclick = () =>
-    armConfirm($('btn-sleep'), sim.active ? '退出模拟？' : '确认关机？', () => cmd(OP.sleep));
+    armConfirm($('btn-sleep'), sim.active ? '退出？' : '确认？', () => cmd(OP.sleep));
 
 $('seg-mode').addEventListener('click', e => {
     const b = e.target.closest('button');
@@ -1340,7 +1358,10 @@ function mountBrewDetail(w) {
     bd.innerHTML = `
       <div class="bd-plot">
         <div class="bd-plot-head">
-          <span class="chip"><i class="chip-line ink"></i>重量 g</span>
+          <span class="bd-plot-chips">
+            <span class="chip"><i class="chip-line ink"></i>重量 g</span>
+            <span class="chip bd-ref-chip"${other ? '' : ' hidden'}><i class="chip-line ref"></i>参考 g</span>
+          </span>
           <label class="bd-flow-choice">流速
             <select data-flow="${w.id}" aria-label="流速曲线">
               <option value="fit">重量拟合</option>
@@ -1699,6 +1720,8 @@ $('bean-accordion').addEventListener('change', async e => {
             bd._u?.destroy();
             bd._u = plotBrew(bd, w, bd._phases);
             const other = brewCache.find(x => x.id === cmpSel.get(w.id));
+            const refChip = bd.querySelector('.bd-ref-chip');
+            if (refChip) refChip.hidden = !other;
             bd.querySelector('.cmp-slot').innerHTML = other
                 ? `<div class="cmp-delta">对比参考：时长 ${w.durationS >= other.durationS ? '+' : ''}${(w.durationS - other.durationS).toFixed(1)}s · 液重 ${w.liquid >= other.liquid ? '+' : ''}${(w.liquid - other.liquid).toFixed(1)}g</div>`
                 : '';
@@ -2032,6 +2055,8 @@ bsList.addEventListener('click', async e => {
 const recipeSheet = $('recipe-sheet');
 const rsEditor = $('rs-editor');
 const rsStagesBox = $('rs-stages-box');
+const BUILTIN_RECIPES_IDS = new Set(BUILTIN_RECIPES.map(r => r.id));
+let editingRecipeId = null;
 
 function renderRecipeList() {
     const list = allRecipes(customRecipes);
@@ -2042,35 +2067,195 @@ function renderRecipeList() {
         const stagesHtml = res.stages.map(s =>
             `<span>${esc(s.label)} ${fmtDur(s.startS)}${s.deltaG ? ` +${s.deltaG}g` : ''}</span>`
         ).join('');
+        const actions = isCustom
+            ? `<span class="rc-card-actions">
+                 <button type="button" class="textbtn" data-rcedit="${esc(r.id)}">编辑</button>
+                 <button type="button" class="textbtn danger-text" data-rcdel="${esc(r.id)}">删</button>
+               </span>`
+            : (r.id !== 'free'
+                ? `<span class="rc-card-actions"><button type="button" class="textbtn" data-rcfork="${esc(r.id)}">微调</button></span>`
+                : '');
         return `
           <div class="rc-card ${curRecipeId === r.id ? 'sel' : ''}" data-rcid="${esc(r.id)}" role="button" tabindex="0">
             <div class="rc-card-head">
               <b>${esc(r.name)}</b>
               <span class="spacer"></span>
               <span class="rc-card-meta">${r.totalS ? `${fmtDur(r.totalS)} · 1:${r.defaultRatio}` : '无分段'}</span>
-              ${isCustom ? `<button type="button" class="textbtn danger-text" data-rcdel="${esc(r.id)}" style="min-height:24px;padding:0 6px">删</button>` : ''}
+              ${actions}
             </div>
             ${r.sub ? `<div class="rc-card-meta">${esc(r.sub)}</div>` : ''}
             ${stagesHtml ? `<div class="rc-stages-mini">${stagesHtml}</div>` : ''}
           </div>`;
     }).join('');
 }
-const BUILTIN_RECIPES_IDS = new Set(['free', 'hoffmann-1cup', 'kasuya-46', 'single-pour', 'iced-pourover', 'espresso']);
 
-function addStageRow(label = '', atS = 0, pct = 25) {
-    const row = document.createElement('div');
-    row.className = 'rc-stage-row';
-    row.innerHTML = `
-      <input type="text" placeholder="阶段名" value="${esc(label)}" required>
-      <input type="number" min="0" step="5" placeholder="秒" value="${atS}" required>
-      <input type="number" min="1" max="100" step="1" placeholder="累计%" value="${pct}" required>
-      <button type="button" class="textbtn danger-text" aria-label="删段">✕</button>`;
-    row.querySelector('button').onclick = () => row.remove();
-    rsStagesBox.appendChild(row);
+function stageValSpec(mode) {
+    return mode === 'mult'
+        ? { head: '累计 ×粉', step: '0.5', min: '0.5', max: '30', placeholder: '×粉' }
+        : { head: '累计 %', step: '1', min: '1', max: '100', placeholder: '%' };
+}
+
+function applyModeToRow(item, mode) {
+    const valIn = item.querySelector('.rs-st-val');
+    const ddIn = item.querySelector('.rs-st-dd');
+    const spec = stageValSpec(mode);
+    valIn.step = spec.step;
+    valIn.min = spec.min;
+    valIn.max = spec.max;
+    valIn.placeholder = spec.placeholder;
+    valIn.disabled = ddIn.checked;
+}
+
+function addStageRow({ label = '', atS = 0, val = 3, isDrawdown = false, tip = '' } = {}) {
+    const mode = $('rs-wmode').value;
+    const item = document.createElement('div');
+    item.className = 'rc-stage-item';
+    item.innerHTML = `
+      <div class="rc-stage-row">
+        <input type="text" class="rs-st-lbl" placeholder="阶段名" value="${esc(label)}" required>
+        <input type="number" class="rs-st-at" min="0" step="5" placeholder="秒" value="${atS}" required>
+        <input type="number" class="rs-st-val" value="${val}" required>
+        <label class="rc-stage-dd" title="滴滤阶段不额外注水"><input type="checkbox" class="rs-st-dd"${isDrawdown ? ' checked' : ''}></label>
+        <button type="button" class="textbtn danger-text rs-st-del" aria-label="删段">✕</button>
+      </div>
+      <div class="rc-stage-sub">
+        <span class="rc-stage-g"></span>
+        <input type="text" class="rs-st-tip rc-stage-tip" placeholder="操作提示（可选）" value="${esc(tip)}" autocomplete="off">
+      </div>`;
+    applyModeToRow(item, mode);
+    item.querySelector('.rs-st-dd').onchange = () => {
+        applyModeToRow(item, $('rs-wmode').value);
+        updateRecipePreview();
+    };
+    item.querySelector('.rs-st-del').onclick = () => {
+        item.remove();
+        syncBloomFromStages();
+        updateRecipePreview();
+    };
+    rsStagesBox.appendChild(item);
+}
+
+function readStageItems() {
+    const mode = $('rs-wmode').value;
+    return [...rsStagesBox.querySelectorAll('.rc-stage-item')].map(item => {
+        const label = item.querySelector('.rs-st-lbl').value.trim() || '注水';
+        const atS = Math.max(0, Math.round(+item.querySelector('.rs-st-at').value || 0));
+        const rawVal = Math.max(0.1, +item.querySelector('.rs-st-val').value || 0);
+        const isDrawdown = item.querySelector('.rs-st-dd').checked;
+        const tip = item.querySelector('.rs-st-tip').value.trim();
+        const st = { label, atS, isDrawdown, tip };
+        if (!isDrawdown) {
+            if (mode === 'mult') st.doseMult = Math.round(rawVal * 100) / 100;
+            else st.pct = Math.max(0.01, Math.min(1, rawVal / 100));
+        }
+        return st;
+    });
+}
+
+function buildDraftRecipe() {
+    const ratio = parseFloat($('rs-ratio').value) || 15;
+    const icePct = Math.max(0, Math.min(0.7, (parseFloat($('rs-ice').value) || 0) / 100));
+    const totalS = Math.max(15, parseInt($('rs-total').value, 10) || 150);
+    const stages = readStageItems().sort((a, b) => a.atS - b.atS);
+    return {
+        id: editingRecipeId || 'draft',
+        name: $('rs-name').value.trim() || '未命名',
+        sub: $('rs-sub').value.trim(),
+        defaultRatio: ratio,
+        icePct,
+        totalS,
+        stages,
+    };
+}
+
+function syncBloomFromStages() {
+    const ats = [...rsStagesBox.querySelectorAll('.rc-stage-item .rs-st-at')]
+        .map(el => +el.value || 0)
+        .sort((a, b) => a - b);
+    if (ats.length >= 2) $('rs-bloom').value = String(Math.max(5, Math.round(ats[1])));
+}
+
+function updateRecipePreview() {
+    if (rsEditor.hidden) return;
+    const dose = doseVal();
+    const draft = buildDraftRecipe();
+    const res = resolveStages(draft, dose, dose * draft.defaultRatio);
+    const items = [...rsStagesBox.querySelectorAll('.rc-stage-item')];
+    const sortedMap = new Map();
+    const indexed = items.map((el, i) => ({ el, atS: +el.querySelector('.rs-st-at').value || 0, i }))
+        .sort((a, b) => a.atS - b.atS);
+    indexed.forEach((entry, idx) => sortedMap.set(entry.el, res.stages[idx]));
+    for (const el of items) {
+        const st = sortedMap.get(el);
+        const gEl = el.querySelector('.rc-stage-g');
+        if (!st) { gEl.textContent = ''; continue; }
+        gEl.textContent = st.isDrawdown
+            ? `滴滤 (${fmtDur(st.startS)})`
+            : `→ ${st.targetG}g (+${st.deltaG}g)`;
+    }
+    const iceStr = res.iceG > 0 ? ` · 冰 ${res.iceG}g + 热 ${res.waterTargetG}g` : '';
+    $('rs-preview').textContent = `按当前 ${dose}g 粉（1:${draft.defaultRatio}）：总水 ${res.waterTargetG}g${iceStr} · 时长 ${fmtDur(res.totalS)}`;
+}
+
+function openRecipeEditor(recipe = null, { isFork = false } = {}) {
+    const isEdit = !!(recipe && !isFork);
+    editingRecipeId = isEdit ? recipe.id : null;
+    $('rs-editor-title').textContent = isEdit ? '编辑配方' : (isFork ? '微调副本' : '新建配方');
+    $('rs-save-btn').textContent = isEdit ? '更新配方' : '保存配方';
+
+    const ratio = recipe?.defaultRatio || ratioVal() || 15;
+    const icePct = Number(recipe?.icePct) || 0;
+    const hotRatio = Math.max(1, ratio * (1 - icePct));
+    const hasMult = !!recipe?.stages?.some(s => Number(s.doseMult) > 0);
+    const mode = (!recipe || hasMult) ? 'mult' : 'pct';
+    $('rs-wmode').value = mode;
+    $('rs-val-head').textContent = stageValSpec(mode).head;
+
+    $('rs-name').value = recipe ? (isFork ? `${recipe.name}（自定义）` : recipe.name) : '';
+    $('rs-sub').value = recipe?.sub || '';
+    $('rs-ratio').value = String(ratio);
+    $('rs-ice').value = String(Math.round(icePct * 100));
+    $('rs-total').value = String(recipe?.totalS || 150);
+
+    rsStagesBox.innerHTML = '';
+    const srcStages = recipe?.stages?.length
+        ? recipe.stages
+        : [
+            { label: '闷蒸', atS: 0, doseMult: 3, tip: '温和打湿粉层充分排气' },
+            { label: '第 1 段', atS: 40, doseMult: 9, tip: '稳定绕圈注水' },
+            { label: '末段注水', atS: 85, doseMult: Math.round(hotRatio * 10) / 10, tip: '中心慢流补齐目标重量' },
+            { label: '滴滤收尾', atS: 120, isDrawdown: true, tip: '流干即移杯' },
+        ];
+    for (const s of srcStages) {
+        let val = 0;
+        if (!s.isDrawdown) {
+            if (mode === 'mult') {
+                val = Number(s.doseMult) > 0
+                    ? Number(s.doseMult)
+                    : Math.round((Number(s.pct ?? 1) * hotRatio) * 10) / 10;
+            } else {
+                val = Number(s.pct) > 0
+                    ? Math.round(Number(s.pct) * 100)
+                    : Math.min(100, Math.round((Number(s.doseMult || hotRatio) / hotRatio) * 100));
+            }
+        }
+        addStageRow({
+            label: s.label,
+            atS: s.atS,
+            val: s.isDrawdown ? 0 : val,
+            isDrawdown: !!s.isDrawdown,
+            tip: s.tip || '',
+        });
+    }
+    syncBloomFromStages();
+    rsEditor.hidden = false;
+    updateRecipePreview();
+    rsEditor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 $('recipe-pick').onclick = () => {
     rsEditor.hidden = true;
+    editingRecipeId = null;
     renderRecipeList();
     recipeSheet.showModal();
 };
@@ -2078,64 +2263,154 @@ $('rs-close').onclick = () => recipeSheet.close();
 recipeSheet.addEventListener('click', e => { if (e.target === recipeSheet) recipeSheet.close(); });
 
 $('rs-new-btn').onclick = () => {
-    rsEditor.hidden = !rsEditor.hidden;
-    if (!rsEditor.hidden && !rsStagesBox.childElementCount) {
-        addStageRow('闷蒸', 0, 20);
-        addStageRow('第 1 段', 40, 60);
-        addStageRow('末段注水', 85, 100);
+    if (!rsEditor.hidden && !editingRecipeId) {
+        rsEditor.hidden = true;
+    } else {
+        openRecipeEditor(null);
     }
 };
-$('rs-cancel-edit').onclick = () => { rsEditor.hidden = true; };
-$('rs-add-stage').onclick = () => {
-    const rows = [...rsStagesBox.querySelectorAll('.rc-stage-row')];
-    const last = rows.at(-1);
-    const lastS = last ? (+last.children[1].value || 0) + 35 : 0;
-    addStageRow(`第 ${rows.length + 1} 段`, lastS, 100);
+$('rs-cancel-edit').onclick = () => {
+    rsEditor.hidden = true;
+    editingRecipeId = null;
 };
+
+$('rs-wmode').onchange = () => {
+    const mode = $('rs-wmode').value;
+    $('rs-val-head').textContent = stageValSpec(mode).head;
+    const ratio = parseFloat($('rs-ratio').value) || 15;
+    const icePct = Math.max(0, Math.min(0.7, (parseFloat($('rs-ice').value) || 0) / 100));
+    const hotRatio = Math.max(1, ratio * (1 - icePct));
+    for (const item of rsStagesBox.querySelectorAll('.rc-stage-item')) {
+        const valIn = item.querySelector('.rs-st-val');
+        const ddIn = item.querySelector('.rs-st-dd');
+        if (!ddIn.checked) {
+            const cur = parseFloat(valIn.value) || 0;
+            valIn.value = mode === 'pct'
+                ? String(Math.max(1, Math.min(100, Math.round((cur / hotRatio) * 100))))
+                : String(Math.max(0.5, Math.round((cur / 100 * hotRatio) * 10) / 10));
+        }
+        applyModeToRow(item, mode);
+    }
+    updateRecipePreview();
+};
+
+$('rs-bloom').onchange = () => {
+    const items = [...rsStagesBox.querySelectorAll('.rc-stage-item')];
+    if (items.length < 2) return;
+    const sorted = items.map(el => ({ el, atS: +el.querySelector('.rs-st-at').value || 0 }))
+        .sort((a, b) => a.atS - b.atS);
+    const { stages: shifted, delta } = shiftBloomDuration(sorted, +$('rs-bloom').value || 40);
+    shifted.forEach((s, i) => {
+        sorted[i].el.querySelector('.rs-st-at').value = String(s.atS);
+    });
+    if (delta) {
+        const curTotal = parseInt($('rs-total').value, 10) || 150;
+        const maxAt = shifted.at(-1)?.atS || 0;
+        $('rs-total').value = String(Math.max(maxAt + 10, curTotal + delta));
+    }
+    updateRecipePreview();
+};
+
+rsEditor.addEventListener('input', updateRecipePreview);
+rsEditor.addEventListener('change', e => {
+    if (e.target.classList.contains('rs-st-at')) syncBloomFromStages();
+    updateRecipePreview();
+});
+
+$('rs-add-stage').onclick = () => {
+    const items = [...rsStagesBox.querySelectorAll('.rc-stage-item')];
+    const mode = $('rs-wmode').value;
+    const ratio = parseFloat($('rs-ratio').value) || 15;
+    const icePct = Math.max(0, Math.min(0.7, (parseFloat($('rs-ice').value) || 0) / 100));
+    const hotRatio = Math.max(1, ratio * (1 - icePct));
+    const last = items.at(-1);
+    const lastS = last ? (+last.querySelector('.rs-st-at').value || 0) + 35 : 0;
+    addStageRow({
+        label: `第 ${items.length + 1} 段`,
+        atS: lastS,
+        val: mode === 'mult' ? Math.round(hotRatio * 10) / 10 : 100,
+        isDrawdown: false,
+    });
+    syncBloomFromStages();
+    updateRecipePreview();
+};
+
+$('rs-add-drawdown').onclick = () => {
+    const items = [...rsStagesBox.querySelectorAll('.rc-stage-item')];
+    const last = items.at(-1);
+    const lastS = last ? (+last.querySelector('.rs-st-at').value || 0) + 25 : 110;
+    addStageRow({ label: '滴滤收尾', atS: lastS, val: 0, isDrawdown: true });
+    updateRecipePreview();
+};
+
 rsEditor.addEventListener('submit', e => {
     e.preventDefault();
     const name = $('rs-name').value.trim();
     if (!name) return;
-    const stages = [...rsStagesBox.querySelectorAll('.rc-stage-row')].map(r => ({
-        label: r.children[0].value.trim() || '注水',
-        atS: Math.max(0, +r.children[1].value || 0),
-        pct: Math.max(0.01, Math.min(1, (+r.children[2].value || 100) / 100)),
-        tip: '',
-    })).sort((a, b) => a.atS - b.atS);
-    const id = `custom-${Date.now()}`;
-    customRecipes.push({
-        id, name,
-        sub: `自定义 · ${stages.length} 段`,
-        defaultRatio: parseFloat($('rs-ratio').value) || 15,
-        icePct: 0,
-        totalS: parseInt($('rs-total').value, 10) || 150,
-        stages,
-    });
+    const draft = buildDraftRecipe();
+    if (!draft.stages.length) {
+        toast('至少保留一个冲煮阶段');
+        return;
+    }
+    const isEdit = !!editingRecipeId;
+    const id = editingRecipeId || `custom-${Date.now()}`;
+    const recipe = {
+        ...draft,
+        id,
+        sub: draft.sub || `自定义 · ${draft.stages.length} 段`,
+    };
+    customRecipes = upsertCustomRecipe(customRecipes, recipe);
     saveCustomRecipes(customRecipes);
     curRecipeId = id;
     localStorage.setItem('curRecipe', id);
+    editingRecipeId = null;
     rsEditor.reset();
     rsStagesBox.innerHTML = '';
     rsEditor.hidden = true;
     renderRecipeList();
-    syncRecipeGuide();
-    toast(`已保存配方「${name}」`);
+    if (recipe.defaultRatio) {
+        ratioIn.value = String(recipe.defaultRatio);
+        ratioChanged();
+    } else {
+        syncRecipeGuide();
+    }
+    toast(isEdit ? `已更新配方「${name}」` : `已保存配方「${name}」`);
 });
 
 $('rs-list').addEventListener('click', e => {
+    const edit = e.target.closest('[data-rcedit]');
+    if (edit) {
+        e.stopPropagation();
+        const r = customRecipes.find(x => x.id === edit.dataset.rcedit);
+        if (r) openRecipeEditor(r, { isFork: false });
+        return;
+    }
+    const fork = e.target.closest('[data-rcfork]');
+    if (fork) {
+        e.stopPropagation();
+        const r = getRecipe(fork.dataset.rcfork, customRecipes);
+        if (r && r.id !== 'free') openRecipeEditor(r, { isFork: true });
+        return;
+    }
     const del = e.target.closest('[data-rcdel]');
     if (del) {
         e.stopPropagation();
         const id = del.dataset.rcdel;
-        customRecipes = customRecipes.filter(r => r.id !== id);
-        saveCustomRecipes(customRecipes);
-        if (curRecipeId === id) {
-            curRecipeId = 'free';
-            localStorage.setItem('curRecipe', 'free');
-        }
-        renderRecipeList();
-        syncRecipeGuide();
-        toast('已删除自定义配方');
+        armConfirm(del, '确认？', () => {
+            customRecipes = deleteCustomRecipe(customRecipes, id);
+            saveCustomRecipes(customRecipes);
+            if (curRecipeId === id) {
+                curRecipeId = 'free';
+                localStorage.setItem('curRecipe', 'free');
+            }
+            if (editingRecipeId === id) {
+                editingRecipeId = null;
+                rsEditor.hidden = true;
+            }
+            renderRecipeList();
+            syncRecipeGuide();
+            toast('已删除自定义配方');
+        });
         return;
     }
     const card = e.target.closest('[data-rcid]');
@@ -2292,8 +2567,10 @@ function pickGhost() {
 
 const autoTimerEl = $('autotimer-toggle');
 autoTimerEl.checked = localStorage.getItem('auto-timer') !== '0';
-autoTimerEl.onchange = () =>
+autoTimerEl.onchange = () => {
     localStorage.setItem('auto-timer', autoTimerEl.checked ? '1' : '0');
+    updateChartHint();
+};
 
 // --- backup / cache / clear -------------------------------------------------
 

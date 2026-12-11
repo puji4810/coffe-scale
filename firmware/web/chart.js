@@ -11,6 +11,7 @@ function theme() {
          matchMedia?.('(prefers-color-scheme: dark)').matches);
     return {
         isDark,
+        plate: v('--plate') || (isDark ? '#1E2123' : '#DADDD8'),
         ink: v('--ink') || '#1F2326',
         amber: v('--amber') || '#B8741A',
         green: v('--green') || '#1F8A52',
@@ -64,8 +65,9 @@ function chartTip(u, tip, data, getDose) {
     const tw = tip.offsetWidth || 160;
     let left = u.cursor.left + 12;
     if (left + tw > bw - 4) left = u.cursor.left - tw - 12;
-    tip.style.left = `${Math.max(4, left)}px`;
-    tip.style.top = '6px';
+    left = Math.max(4, Math.min(left, Math.max(4, bw - tw - 4)));
+    tip.style.left = `${left}px`;
+    tip.style.top = '22px';
 }
 
 function mountTip(u, data, getDose) {
@@ -74,6 +76,63 @@ function mountTip(u, data, getDose) {
     tip.style.display = 'none';
     u.over.appendChild(tip);
     return u.hooks.setCursor.push(u => chartTip(u, tip, data, getDose));
+}
+
+/// Enable smooth single-finger touch scrubbing across uPlot charts while preserving vertical page scroll.
+function enableTouchScrub(u, hooks = {}) {
+    const over = u.over;
+    if (!over) return;
+    let startX = 0, startY = 0, mode = null;
+
+    const coords = touch => {
+        const r = over.getBoundingClientRect();
+        return {
+            left: Math.max(0, Math.min(r.width, touch.clientX - r.left)),
+            top: Math.max(0, Math.min(r.height, touch.clientY - r.top)),
+        };
+    };
+
+    over.addEventListener('touchstart', e => {
+        if (e.touches.length !== 1) {
+            mode = null;
+            hooks.onScrub?.(false);
+            return;
+        }
+        const t = e.touches[0];
+        startX = t.clientX;
+        startY = t.clientY;
+        mode = null;
+        const pos = coords(t);
+        u.setCursor(pos);
+        hooks.onScrub?.(true, pos.left, pos.top);
+    }, { passive: true });
+
+    over.addEventListener('touchmove', e => {
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const dx = Math.abs(t.clientX - startX);
+        const dy = Math.abs(t.clientY - startY);
+        if (!mode && (dx > 6 || dy > 6)) {
+            mode = dx >= dy ? 'scrub' : 'scroll';
+        }
+        if (mode === 'scroll') {
+            hooks.onScrub?.(false);
+            return;
+        }
+        if (mode === 'scrub') {
+            e.preventDefault();
+            const pos = coords(t);
+            u.setCursor(pos);
+            hooks.onScrub?.(true, pos.left, pos.top);
+        }
+    }, { passive: false });
+
+    const end = () => {
+        mode = null;
+        hooks.onScrub?.(false);
+    };
+    over.addEventListener('touchend', end, { passive: true });
+    over.addEventListener('touchcancel', end, { passive: true });
 }
 
 /// Linearly resample a reference `{ t[], w[] }` onto live/union x grid.
@@ -109,14 +168,14 @@ function chartOpts(el, c, getTarget) {
         },
         series: [
             {},
-            { label: 'g', scale: 'w', stroke: c.ink, width: 2,
+            { label: 'g', scale: 'w', stroke: c.ink, width: 2.2,
               points: { show: false } },
-            { label: '实时 g/s', scale: 'f', stroke: c.amber, width: 2.4,
-              fill: u => flowGrad(u, c.isDark, 0.22),
+            { label: '实时 g/s', scale: 'f', stroke: c.amber, width: 1.8,
+              fill: u => flowGrad(u, c.isDark, 0.13),
               points: { show: false } },
             { label: '参考 g', scale: 'w', stroke: c.ref, width: 1.5,
               dash: [6, 4], points: { show: false } },
-            { label: '引导 g', scale: 'w', stroke: c.green, width: 1.5,
+            { label: '引导 g', scale: 'w', stroke: c.green, width: 1.7,
               dash: [3, 4], points: { show: false } },
         ],
         axes: [
@@ -132,6 +191,18 @@ function chartOpts(el, c, getTarget) {
     };
 }
 
+function drawLabelPill(ctx, text, x, y, color, bg) {
+    const tw = ctx.measureText(text).width;
+    ctx.save();
+    ctx.globalAlpha = 0.82;
+    ctx.fillStyle = bg;
+    ctx.fillRect(x - 2, y - 10, tw + 4, 13);
+    ctx.restore();
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+    return tw;
+}
+
 export class ScaleChart {
     constructor(el, windowS = 600) {
         this.windowS = windowS;
@@ -141,10 +212,15 @@ export class ScaleChart {
         this.x = []; this.w = []; this.f = [];
 
         this.c = theme();
+        this._hiddenSeries = new Set();
+        this._scrubbing = false;
+        this._scrubLeft = 0;
+        this._scrubTop = 0;
         const opts = chartOpts(el, this.c, () => this.target);
         opts.hooks = { setCursor: [u => this.updateTip(u)],
                        draw: [u => this.drawOverlays(u)] };
         this.u = new uPlot(opts, [[], [], [], [], []], el);
+        this._attachScrub();
 
         this.ghost = null;
         this.guide = null;              // recipe curve {t[], w[], markers[]}
@@ -163,6 +239,24 @@ export class ScaleChart {
         this.target = null;
         this.dose = 0;
         this.visible = true;
+    }
+
+    _attachScrub() {
+        enableTouchScrub(this.u, {
+            onScrub: (active, left, top) => {
+                this._scrubbing = active;
+                if (active) {
+                    this._scrubLeft = left;
+                    this._scrubTop = top;
+                }
+            },
+        });
+    }
+
+    setSeriesVisible(idx, show) {
+        if (show) this._hiddenSeries.delete(idx);
+        else this._hiddenSeries.add(idx);
+        this.u.setSeries(idx, { show: !!show });
     }
 
     setTarget(v) {
@@ -211,6 +305,10 @@ export class ScaleChart {
         ctx.font = '11px "Barlow Semi Condensed", "PingFang SC", system-ui, sans-serif';
         ctx.textAlign = 'left';
         const rgb = this.c.isDark ? '61,214,140' : '31,138,82';
+        const rightLimit = this.target > 0
+            ? u.bbox.left + u.bbox.width - 78
+            : u.bbox.left + u.bbox.width - 4;
+        let lastLabelRight = -Infinity;
         for (const m of this.guide.markers) {
             const xVal = this._ghostBase + m.s;
             const xPos = u.valToPos(xVal, 'x', true);
@@ -222,8 +320,12 @@ export class ScaleChart {
             ctx.moveTo(xPos, u.bbox.top);
             ctx.lineTo(xPos, u.bbox.top + u.bbox.height);
             ctx.stroke();
-            ctx.fillStyle = this.c.green;
-            ctx.fillText(m.label, xPos + 4, u.bbox.top + 12);
+            const labelX = xPos + 4;
+            const tw = ctx.measureText(m.label).width;
+            if (labelX > lastLabelRight + 6 && labelX + tw < rightLimit) {
+                drawLabelPill(ctx, m.label, labelX, u.bbox.top + 12, this.c.green, this.c.plate);
+                lastLabelRight = labelX + tw;
+            }
         }
         ctx.restore();
     }
@@ -282,6 +384,9 @@ export class ScaleChart {
         const d = this.data5();
         this.lastData = d;
         this.u.setData(d);
+        if (this._scrubbing) {
+            this.u.setCursor({ left: this._scrubLeft, top: this._scrubTop });
+        }
     }
 
     retheme() {
@@ -291,6 +396,10 @@ export class ScaleChart {
         opts.hooks = { setCursor: [u => this.updateTip(u)],
                        draw: [u => this.drawOverlays(u)] };
         this.u = new uPlot(opts, this.data5(), this.el);
+        for (const idx of this._hiddenSeries) {
+            this.u.setSeries(idx, { show: false });
+        }
+        this._attachScrub();
         this.tip = document.createElement('div');
         this.tip.className = 'chart-tip';
         this.tip.style.display = 'none';
@@ -319,11 +428,33 @@ export class ScaleChart {
         if (this.t0 !== null && t < this.lastT) this.clear();
         this.lastT = t;
         if (this.t0 === null) this.t0 = t;
-        const s = (t - this.t0) / 1000;
+        this._pushSec((t - this.t0) / 1000, grams, flow);
+    }
+
+    /// Push a sample directly at brew-timer seconds (t = 0 when timer starts).
+    pushAtSec(sec, grams, flow) {
+        const s = Math.max(0, Number(sec) || 0);
+        if (this.x.length && s < this.x[this.x.length - 1] - 1e-4) {
+            this.clear();
+        }
+        if (this.t0 === null) this.t0 = 0;
+        this.lastT = s * 1000;
+        this._pushSec(s, grams, flow);
+    }
+
+    _pushSec(s, grams, flow) {
         const x = this.x;
-        x.push(s); this.w.push(grams); this.f.push(flow);
-        this.g.push(this._sampleAt(this.ghost, 'gi', s));
-        this.r.push(this._sampleAt(this.guide, 'ri', s));
+        if (x.length && Math.abs(s - x[x.length - 1]) < 1e-4) {
+            const k = x.length - 1;
+            this.w[k] = grams;
+            this.f[k] = flow;
+            this.g[k] = this._sampleAt(this.ghost, 'gi', s);
+            this.r[k] = this._sampleAt(this.guide, 'ri', s);
+        } else {
+            x.push(s); this.w.push(grams); this.f.push(flow);
+            this.g.push(this._sampleAt(this.ghost, 'gi', s));
+            this.r.push(this._sampleAt(this.guide, 'ri', s));
+        }
 
         const cut = s - this.windowS;
         let i = 0;
@@ -371,15 +502,18 @@ export function brewPlot(el, t, w, f, other = null, flowLabel = '拟合流速', 
         ctx.textAlign = 'left';
         const rgbA = c.isDark ? '232,163,61' : '184,116,26';
         const rgbB = c.isDark ? '61,214,140' : '31,138,82';
+        let lastLabelRight = -Infinity;
         phases.forEach((p, idx) => {
             const x0 = Math.max(u.bbox.left, u.valToPos(p.startS, 'x', true));
             const x1 = Math.min(u.bbox.left + u.bbox.width, u.valToPos(p.endS, 'x', true));
             if (x1 <= x0) return;
             ctx.fillStyle = idx % 2 === 0 ? `rgba(${rgbA},0.065)` : `rgba(${rgbB},0.055)`;
             ctx.fillRect(x0, u.bbox.top, x1 - x0, u.bbox.height);
-            if (x1 - x0 > 24) {
-                ctx.fillStyle = c.dim;
-                ctx.fillText(p.label, x0 + 4, u.bbox.top + 12);
+            const labelX = x0 + 4;
+            const tw = ctx.measureText(p.label).width;
+            if (x1 - x0 > 24 && labelX > lastLabelRight + 6 && labelX + tw < u.bbox.left + u.bbox.width - 4) {
+                drawLabelPill(ctx, p.label, labelX, u.bbox.top + 12, c.dim, c.plate);
+                lastLabelRight = labelX + tw;
             }
         });
         ctx.restore();
@@ -418,11 +552,12 @@ export function brewPlot(el, t, w, f, other = null, flowLabel = '拟合流速', 
             { scale: 'f', side: 1, stroke: c.amber, grid: { stroke: c.grid },
               font: c.font, size: 40 },
         ],
-        legend: { show: !!other },
+        legend: { show: false },
         cursor: { show: true, drag: { x: false, y: false } },
         hooks: { setCursor: [], draw: [drawPhases] },
     }, data, el);
     mountTip(u, data, () => dose);
+    enableTouchScrub(u);
     const observer = new ResizeObserver(() => {
         if (el.clientWidth && el.clientHeight &&
             (u.width !== el.clientWidth || u.height !== el.clientHeight))

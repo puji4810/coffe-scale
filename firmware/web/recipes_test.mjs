@@ -7,6 +7,9 @@ import {
     resolveStages,
     activeStage,
     recipeCurve,
+    upsertCustomRecipe,
+    deleteCustomRecipe,
+    shiftBloomDuration,
 } from './recipes.js';
 
 test('built-in recipes include free, hoffmann, 4:6, single-pour, iced, espresso', () => {
@@ -73,4 +76,61 @@ test('recipeCurve produces monotone timestamps ending at waterTargetG', () => {
         assert.ok(curve.w[i] >= curve.w[i - 1], 'recipe cumulative weight must be non-decreasing');
     }
     assert.equal(curve.markers.length, 6);
+});
+
+test('doseMult scales stage targets proportionally to coffee dose', () => {
+    const rec = {
+        id: 'custom-mult',
+        name: '粉重比例三段',
+        defaultRatio: 15,
+        icePct: 0,
+        totalS: 150,
+        stages: [
+            { label: '闷蒸', atS: 0, doseMult: 3 },
+            { label: '第 1 段', atS: 45, doseMult: 9 },
+            { label: '末段注水', atS: 85, toTarget: true },
+            { label: '滴滤收尾', atS: 120, isDrawdown: true },
+        ],
+    };
+    const r15 = resolveStages(rec, 15, 225);
+    assert.deepEqual(r15.stages.map(s => s.targetG), [45, 135, 225, 225]);
+    assert.deepEqual(r15.stages.map(s => s.deltaG), [45, 90, 90, 0]);
+    assert.equal(r15.stages[3].isDrawdown, true);
+
+    const r20 = resolveStages(rec, 20, 300);
+    assert.deepEqual(r20.stages.map(s => s.targetG), [60, 180, 300, 300]);
+    assert.deepEqual(r20.stages.map(s => s.deltaG), [60, 120, 120, 0]);
+});
+
+test('shiftBloomDuration shifts stage 2+ timestamps cleanly', () => {
+    const stages = [
+        { label: '闷蒸', atS: 0, doseMult: 3 },
+        { label: '第 1 段', atS: 40, doseMult: 9 },
+        { label: '末段', atS: 85, doseMult: 15 },
+        { label: '滴滤', atS: 120, isDrawdown: true },
+    ];
+    const { stages: shifted, delta } = shiftBloomDuration(stages, 50);
+    assert.equal(delta, 10);
+    assert.deepEqual(shifted.map(s => s.atS), [0, 50, 95, 130]);
+
+    const { stages: shorter, delta: negDelta } = shiftBloomDuration(shifted, 25);
+    assert.equal(negDelta, -25);
+    assert.deepEqual(shorter.map(s => s.atS), [0, 25, 70, 105]);
+});
+
+test('upsertCustomRecipe and deleteCustomRecipe manage recipes immutably', () => {
+    const a = { id: 'c1', name: 'A', defaultRatio: 15, totalS: 140, stages: [] };
+    const b = { id: 'c2', name: 'B', defaultRatio: 16, totalS: 160, stages: [] };
+    let list = upsertCustomRecipe([], a);
+    list = upsertCustomRecipe(list, b);
+    assert.equal(list.length, 2);
+
+    const aUpdated = { ...a, name: 'A2' };
+    list = upsertCustomRecipe(list, aUpdated);
+    assert.equal(list.length, 2);
+    assert.equal(list[0].name, 'A2');
+
+    list = deleteCustomRecipe(list, 'c1');
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, 'c2');
 });
